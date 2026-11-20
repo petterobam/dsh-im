@@ -57,6 +57,9 @@ built-in package.
    / `update-ui.test.mjs` assert the npm self-update flow the fork replaces with
    the built-in "ships with the app" policy. The three files stay in the tree for
    a future upstream refresh.
+10. **有风 Buddy product naming in removal flows** — all IM channel
+    removal confirmations, accessibility labels and the released-bot notice use
+    the current product name instead of the upstream “DeepSeek Harness” label.
 
 ## Refresh workflow
 

@@ -723,7 +723,7 @@ const EN = Object.freeze({
   '已取消添加机器人。': 'Adding the bot was cancelled.',
   '${newBot.bot.name}已连接，可以在飞书中开始聊天。': '${newBot.bot.name} is connected and ready to chat in Feishu.',
   '${bot.name}操作失败，请查看机器人状态。': '${bot.name} operation failed. Check the bot status.',
-  '${bot.name}已从此 DeepSeek Harness 移除；飞书开放平台中的应用未被删除。': '${bot.name} was removed from this DeepSeek Harness. The app in Feishu Open Platform was not deleted.',
+  '${bot.name}已从有风 Buddy 移除；飞书开放平台中的应用未被删除。': '${bot.name} was removed from Youfeng Buddy. The app in Feishu Open Platform was not deleted.',
   '无法读取连接状态': 'Could not load connection status',
   'QQ 服务没有返回扫码绑定进度': 'QQ did not return QR setup progress',
   'QQ 扫码服务没有返回有效的绑定任务': 'QQ did not return a valid setup attempt',
@@ -932,10 +932,10 @@ function translateDynamic(text) {
   if (match) return `Connect ${channelName(match[1])} bot manually`;
   match = /^(.+) 设置$/.exec(text);
   if (match) return `${channelName(match[1])} settings`;
-  match = /^从 DeepSeek Harness 移除“(.+)”？$/.exec(text);
-  if (match) return `Remove “${match[1]}” from DeepSeek Harness?`;
-  match = /^从 DeepSeek Harness 移除(.+)$/.exec(text);
-  if (match) return `Remove ${match[1]} from DeepSeek Harness`;
+  match = /^从有风 Buddy 移除“(.+)”？$/.exec(text);
+  if (match) return `Remove “${match[1]}” from Youfeng Buddy?`;
+  match = /^从有风 Buddy 移除(.+)$/.exec(text);
+  if (match) return `Remove ${match[1]} from Youfeng Buddy`;
   match = /^(.+)的飞书授权流程$/.exec(text);
   if (match) return `Feishu authorization flow for ${match[1]}`;
   match = /^用于为(.+)补全权限与回调的一次性授权二维码$/.exec(text);

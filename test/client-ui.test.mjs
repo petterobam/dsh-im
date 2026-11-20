@@ -570,6 +570,32 @@ test('Feishu bot cards place the application identifier under the bot name', asy
   assert.match(styles, /\.bxf-repairAction:hover \.bxf-repairTooltip,[^]*\.bxf-repairAction:focus-within \.bxf-repairTooltip \{[^}]*visibility: visible;/);
 });
 
+test('remove confirmation uses the 有风 Buddy product name', () => {
+  const connection = {
+    botId: 'bot-feishu-remove',
+    state: 'connected',
+    connected: true,
+    bot: {
+      name: 'Bug统计日报',
+      appIdMasked: 'cli_aaf4••••1234',
+      domain: 'feishu',
+    },
+    health: { summary: '长连接运行正常', lastCheckedAt: null },
+  };
+  const markup = renderToStaticMarkup(React.createElement(FeishuBotCard, {
+    connection,
+    removing: true,
+    onReconnect() {},
+    onRequestRemove() {},
+    onConfirmRemove() {},
+    onCancelRemove() {},
+  }));
+
+  assert.match(markup, /从有风 Buddy 移除“Bug统计日报”？/);
+  assert.match(markup, /aria-label="从有风 Buddy 移除Bug统计日报"/);
+  assert.doesNotMatch(markup, /DeepSeek Harness/);
+});
+
 test('Feishu keeps its heading controls on one row without a plus icon', async () => {
   const styles = await readFile(FEISHU_STYLES_URL, 'utf8');
   const markup = renderToStaticMarkup(React.createElement(FeishuSettingsTab, {
