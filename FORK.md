@@ -60,6 +60,13 @@ built-in package.
 10. **有风 Buddy product naming in removal flows** — all IM channel
     removal confirmations, accessibility labels and the released-bot notice use
     the current product name instead of the upstream “DeepSeek Harness” label.
+11. **Harness 0.2.2 Typert peer compatibility** — the modern Harness API and
+    command executor create one shared owner peer through
+    `ctx.connection.createPeer` and pass it to every Typert gateway invoke and
+    stream. DeepSeek Harness 0.2.2 requires a `PeerScope` on gateway requests;
+    omitting it failed every IM stream RPC with `Cannot read properties of
+    undefined (reading 'signal')`. The same change preserves `RemoteError`
+    identities through the legacy RPC envelope.
 
 ## Refresh workflow
 
