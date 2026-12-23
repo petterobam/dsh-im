@@ -230,71 +230,26 @@ test('slot withdrawal and plugin disposal cancel active registrations and pendin
   assert.equal(host.slots.waiting.size, 0);
 });
 
-test('client startup waits for configuration before showing the sidebar', async (t) => {
-  for (const [scenario, initial, visible] of [
-    ['configured auto', { ok: true, value: { mode: 'auto', visible: false } }, false],
-    ['zero channels', { ok: true, value: { mode: 'auto', visible: true } }, true],
-    ['always show', { ok: true, value: { mode: 'show', visible: true } }, true],
-    ['always hide', { ok: true, value: { mode: 'hide', visible: false } }, false],
-    ['unavailable Host', { ok: false, error: { message: 'unavailable' } }, false],
-  ]) await t.test(scenario, async (t) => {
-    const root = new Context();
-    const slots = slotLedger(true);
-    const hasImSidebar = () => [...slots.entries.values()].some(({ options }) =>
-      options.name === 'sidebar.panellist' && options.id === IM_MAIN_PANEL_ID);
-    let finishInitial;
-    const calls = [];
-    const selected = [];
-    root.provide('slots', slots);
-    root.provide('locale', { register: () => () => {}, bind: () => (key) => key });
-    root.provide('workspaces', {});
-    root.provide('layout', { selectPanel: (id) => selected.push(id) });
-    root.provide('connection', { rpc: { call: async (_path, _channel, { method, payload }) => {
-      calls.push({ channel: _channel, method });
-      if (method === 'settings.sidebar-entry.get') return new Promise((resolve) => { finishInitial = resolve; });
-      if (method === 'settings.sidebar-entry.set') return { ok: true, value: { mode: payload.mode, visible: payload.mode === 'show' } };
-      return { ok: true, value: {} };
-    } } });
-    const plugin = root.plugin({ name: 'test-client-sidebar', apply: applyClient });
-    t.after(() => plugin.dispose());
-    await plugin.await();
-    await flush();
-    assert.equal(slots.entries.size, 4,
-      'both main panels, plugin details and settings are registered without a history sidebar');
-    assert.equal([...slots.entries.values()].some(({ options }) =>
-      options.name === 'sidebar.panellist' && options.id === CHANNEL_SESSIONS_PANEL_ID), false);
-    assert.equal(hasImSidebar(), false);
-    assert.equal([...slots.waiting].some(item => item.name === 'sidebar.panellist'
-      && item.registration?.id === IM_MAIN_PANEL_ID), false,
-    'loading must not enqueue the IM sidebar registration that could flash when the slot arrives');
-    finishInitial(initial);
-    await flush();
-    assert.equal(hasImSidebar(), visible);
-    assert.equal(slots.entries.size, visible ? 5 : 4);
-    if (scenario === 'always hide') {
-      const page = [...slots.entries.values()].find(({ options }) => options.key === IM_MAIN_PANEL_ID);
-      let renderer;
-      await act(async () => {
-        renderer = create(React.createElement(page.component, page.options.inject()));
-        await flush();
-      });
-      const entry = renderer.root.findByProps({ className: 'dim-sessionHistoryButton' });
-      assert.equal(entry.props['aria-label'], '会话记录');
-      act(() => entry.props.onClick());
-      assert.deepEqual(selected, [CHANNEL_SESSIONS_PANEL_ID]);
-      act(() => renderer.unmount());
-    }
-    const { globalSettingsRpcCall } = slots.entries.get('settings.section').options.inject();
-    await globalSettingsRpcCall('settings.sidebar-entry.set', { mode: 'show' });
-    assert.equal(slots.entries.size, 5);
-    await globalSettingsRpcCall('settings.sidebar-entry.set', { mode: 'hide' });
-    assert.equal(slots.entries.size, 4);
-    assert.ok(calls.filter(({ method }) => method.startsWith('settings.sidebar-entry.'))
-      .every(({ channel }) => channel === 'dsh-im/dsh-im-sidebar'));
-    await globalSettingsRpcCall('settings.group-history.get', {});
-    assert.deepEqual(calls.at(-1), { channel: 'dsh-im/dsh-im-settings', method: 'settings.group-history.get' });
-    await plugin.dispose();
-    assert.equal(slots.entries.size, 0);
-    assert.equal(slots.waiting.size, 0);
-  });
+test('Buddy client leaves the sidebar plugin page and visibility controls to Desktop', async (t) => {
+  const root = new Context();
+  const slots = slotLedger(true);
+  const calls = [];
+  root.provide('slots', slots);
+  root.provide('locale', { register: () => () => {}, bind: () => (key) => key });
+  root.provide('workspaces', {});
+  root.provide('layout', { selectPanel: () => {} });
+  root.provide('connection', { rpc: { call: async (_path, channel, { method }) => {
+    calls.push({ channel, method });
+    return { ok: true, value: {} };
+  } } });
+  const plugin = root.plugin({ name: 'test-client-sidebar-removed', apply: applyClient });
+  t.after(() => plugin.dispose());
+  await plugin.await();
+  await flush();
+  const registrations = [...slots.entries.values()].map(({ options }) => options);
+  assert.equal(registrations.some(options => options.name === 'sidebar.panellist'), false);
+  assert.equal(registrations.some(options => options.name === 'plugins.detail.actions'), false);
+  assert.equal(registrations.some(options => options.key === IM_MAIN_PANEL_ID), false);
+  assert.equal(calls.some(({ method }) => method.startsWith('settings.sidebar-entry.')), false);
+  assert.ok(registrations.some(options => options.name === 'settings.section'));
 });

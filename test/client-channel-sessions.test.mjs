@@ -4,11 +4,11 @@ import React from 'react';
 import TestRenderer from 'react-test-renderer';
 import {
   CHANNEL_SESSIONS_PANEL_ID,
+  IM_MAIN_PANEL_ID,
   ChannelSessionsPanel,
   installChannelSessionsPage,
 } from '../plugin-src/client/im-channels.js';
 import { en, setImTranslator } from '../plugin-src/client/i18n.js';
-import { IM_MAIN_PANEL_ID } from '../plugin-src/client/plugin-page.js';
 
 const { act, create } = TestRenderer;
 const h = React.createElement;

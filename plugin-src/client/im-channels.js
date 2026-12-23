@@ -3,7 +3,8 @@
 import * as React from 'react';
 import { callManagementRpc } from '../management-rpc.mjs';
 import { h, IM_LOCALE_NAMESPACE, imLocale, localizeTemplate, localizeText } from './i18n.js';
-import { IM_MAIN_PANEL_ID } from './plugin-page.js';
+// Desktop owns the permanent IM main panel; channel history returns to it.
+export const IM_MAIN_PANEL_ID = 'im-bot';
 export const CHANNEL_LIST_RPC_CHANNEL = '/dsh-im-channels';
 export const CHANNEL_SESSIONS_PANEL_ID = 'xmanrui-dsh-im-channels';
 
