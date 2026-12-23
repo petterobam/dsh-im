@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -24,6 +24,27 @@ async function plugin(directory, version = '3.0.8') {
   });
   await Promise.all(['lib/index.js', 'lib/client.js', 'cordis.patch.yml']
     .map((entry) => writeFile(join(directory, entry), '')));
+}
+
+function isLinkPrivilegeError(error) {
+  return ['EACCES', 'EPERM', 'ENOSYS', 'UNKNOWN'].includes(error?.code);
+}
+
+async function linkDirectory(target, link) {
+  try {
+    await symlink(target, link, 'dir');
+    return 'symlink';
+  } catch (error) {
+    if (!isLinkPrivilegeError(error)) throw error;
+  }
+  try {
+    await symlink(target, link, 'junction');
+    return 'junction';
+  } catch (error) {
+    if (!isLinkPrivilegeError(error)) throw error;
+  }
+  await cp(target, link, { recursive: true });
+  return 'copy';
 }
 
 function operation({ output = '', errors = '', exitCode = 0, signal, pending = false, onCancel } = {}) {
@@ -60,7 +81,7 @@ async function fixture(t, { desktop = false, name = 'update-test', hoisted = fal
   await plugin(installedDir);
   if (!hoisted) {
     await mkdir(join(installedLink, '..'), { recursive: true });
-    await symlink(installedDir, installedLink, 'dir');
+    await linkDirectory(installedDir, installedLink);
   }
   const manifest = { name: `dsh-profile-${name}`, private: true, dependencies: { [PACKAGE_NAME]: '3.0.8' } };
   await json(join(profileDir, 'package.json'), manifest);
@@ -129,6 +150,113 @@ async function fixture(t, { desktop = false, name = 'update-test', hoisted = fal
   };
 }
 
+async function packagedDesktopFixture(t) {
+  const f = await fixture(t, { name: 'desktop', hoisted: true });
+  const resources = join(f.root, 'DeepSeek Harness', 'Resources');
+  const root = join(resources, 'app.asar', 'dsh');
+  const scope = join(root, 'node_modules', '@deepseek-ai');
+  const host = join(scope, 'dsh-desktop-host');
+  const entry = join(host, 'lib/index.js');
+  const cli = join(host, 'lib/cli.js');
+  const anchor = join(scope, 'dsh/package.json');
+  const support = join(resources, 'runtime');
+  const primary = join(support, 'primary-runtime');
+  const pnpm = join(primary, 'dependencies/pnpm/bin/pnpm.mjs');
+  await json(anchor, { name: '@deepseek-ai/dsh' });
+  await json(join(host, 'package.json'), { name: '@deepseek-ai/dsh-desktop-host' });
+  for (const file of [entry, cli, pnpm]) {
+    await mkdir(join(file, '..'), { recursive: true });
+    await writeFile(file, '');
+  }
+  const profile = {
+    name: 'desktop', home: f.homeDir, dir: f.profileDir, installAnchor: anchor,
+    startedBundles: [PACKAGE_NAME],
+    packageManager: { command: process.execPath, args: ['--expose-internals', pnpm] },
+  };
+  f.ctx.profileContext = profile;
+  Object.assign(f.options, {
+    electron: '44.11.5', ctx: { get: (key) => f.ctx[key] },
+    argv: [process.execPath, entry, root, f.profileDir, primary, pnpm, join(support, 'bin')],
+    env: { PATH: '/usr/bin' }, execArgv: ['--inspect'],
+  });
+  return { ...f, cli, pnpm, profile };
+}
+
+test('packaged Desktop verifies profileContext and runs only its own pnpm and CLI', async (t) => {
+  const f = await packagedDesktopFixture(t);
+  const runtime = f.runtime();
+  const info = await runtime.inspect();
+  assert.equal(info.eligible, true);
+  assert.equal(info.environmentKind, 'desktop');
+  assert.equal(info.profileName, 'desktop');
+  assert.deepEqual(f.calls, []);
+  await runtime.install('3.0.9', { expectedInstallationKey: info.installationKey });
+  assert.equal(f.calls.length, 2);
+  assert.deepEqual(f.calls[0].argv, [process.execPath, '--expose-internals', f.pnpm,
+    'config', 'get', '@xmanrui:registry', '--json']);
+  assert.deepEqual(f.calls[1].argv, [process.execPath, '--expose-internals', f.cli, 'plugin', '--profile',
+    'desktop', 'add', '-w', '--save-exact', `${PACKAGE_NAME}@3.0.9`, `--registry=${NPM_REGISTRY}`]);
+  for (const spec of f.calls) {
+    assert.equal(spec.env.ELECTRON_RUN_AS_NODE, '1');
+    assert.equal(spec.env.DSH_HOME, f.homeDir);
+    assert.equal(spec.cwd, f.profileDir);
+    assert.equal('shell' in spec, false);
+  }
+});
+
+test('packaged Desktop never guesses from argv alone or accepts conflicting profile paths', async (t) => {
+  const f = await packagedDesktopFixture(t);
+  const runtime = f.runtime();
+  const before = await runtime.inspect();
+  f.options.argv[3] = f.root;
+  const conflict = await runtime.inspect({ preflight: true });
+  assert.equal(conflict.blockedReason, 'unknown-profile');
+  assert.ok(!conflict.profileName);
+  await assert.rejects(runtime.install('3.0.9', { expectedInstallationKey: before.installationKey }),
+    { code: 'installation-changed' });
+  f.options.argv[3] = f.profileDir;
+  f.profile.dir = f.root;
+  assert.equal((await runtime.inspect()).blockedReason, 'unknown-profile');
+  delete f.ctx.profileContext;
+  assert.equal((await runtime.inspect()).blockedReason, 'unknown-profile');
+  assert.deepEqual(f.calls, []);
+});
+
+test('packaged Desktop rejects unverified launchers, pnpm, and unavailable services', async (t) => {
+  for (const change of [
+    (f) => { f.options.argv[1] = f.cliEntry; },
+    (f) => { f.profile.packageManager.args[1] = f.cliEntry; },
+    (f) => { f.profile.installAnchor = join(f.profileDir, 'package.json'); },
+    (f) => { f.profile.startedBundles = []; },
+    (f) => { delete f.ctx.subprocess; },
+    (f) => unlink(f.cli),
+  ]) {
+    const f = await packagedDesktopFixture(t);
+    await change(f);
+    const result = await f.runtime().inspect({ preflight: true });
+    assert.equal(result.profileName, 'desktop');
+    assert.equal(result.blockedReason, 'executor-unavailable');
+    assert.deepEqual(f.calls, []);
+  }
+});
+
+test('packaged Desktop preserves the source link and refuses alternate scoped registries', async (t) => {
+  const f = await packagedDesktopFixture(t);
+  f.registry(JSON.stringify('https://mirror.invalid/'));
+  await assert.rejects(f.runtime().install('3.0.9'), { code: 'registry-conflict' });
+  assert.equal(f.calls.length, 1);
+  await json(join(f.profileDir, 'package.json'), {
+    ...f.manifest, dependencies: { [PACKAGE_NAME]: 'link:/work/dsh-im' },
+  });
+  const runtime = f.runtime();
+  const info = await runtime.inspect({ preflight: true });
+  assert.equal(info.profileName, 'desktop');
+  assert.equal(info.blockedReason, 'source-install');
+  assert.equal(info.sourceInstall, true);
+  await assert.rejects(runtime.install('3.0.9'), { code: 'source-install' });
+  assert.equal(f.calls.length, 1);
+});
+
 test('read-only inspection accepts normal pnpm symlinks and never starts a process', async (t) => {
   const f = await fixture(t);
   const info = await f.runtime().inspect();
@@ -174,8 +302,8 @@ test('local, Git, alias and external-directory installations cannot be replaced'
   }
   const sourceDir = join(f.root, 'source-checkout');
   await plugin(sourceDir);
-  await unlink(f.installedLink);
-  await symlink(sourceDir, f.installedLink, 'dir');
+  await rm(f.installedLink, { recursive: true, force: true });
+  await linkDirectory(sourceDir, f.installedLink);
   await json(join(f.profileDir, 'package.json'), f.manifest);
   f.options.moduleUrl = pathToFileURL(join(sourceDir, 'lib/index.js')).href;
   const inspected = await f.runtime().inspect();
@@ -209,8 +337,8 @@ test('inspection reads new disk versions and snapshots without require cache', a
   const before = await runtime.inspect();
   const newDir = join(f.profileDir, 'node_modules/.pnpm/@xmanrui+dsh-im@3.0.9/node_modules', PACKAGE_NAME);
   await plugin(newDir, '3.0.9');
-  await unlink(f.installedLink);
-  await symlink(newDir, f.installedLink, 'dir');
+  await rm(f.installedLink, { recursive: true, force: true });
+  await linkDirectory(newDir, f.installedLink);
   const after = await runtime.inspect();
   assert.equal(after.installedVersion, '3.0.9');
   assert.equal(after.packageValid, true);

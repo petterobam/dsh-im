@@ -1,4 +1,7 @@
 import manifest from '../../package.json' with { type: 'json' };
+import { registerManagementRpc } from '../management-rpc.mjs';
+import { createUpdateRuntime } from './update-runtime.mjs';
+import { createUpdateService } from './update-service.mjs';
 
 export const UPDATE_RPC_CHANNEL = '/dsh-im';
 export const UPDATE_ENDPOINTS = Object.freeze(['update.status', 'update.check', 'update.install']);
@@ -50,8 +53,8 @@ function builtinUpdateSnapshot() {
 }
 
 /** Built-in plugin updates ship with the Desktop application, never through npm. */
-export function installUpdateRpc(ctx) {
-  return ctx.connection.rpc.handle(UPDATE_RPC_CHANNEL, async (endpoint, payload, signal) => {
+export function installUpdateRpc(ctx, options = {}) {
+  return registerManagementRpc(ctx, UPDATE_RPC_CHANNEL, async (endpoint, payload, signal) => {
     if (!UPDATE_ENDPOINTS.includes(endpoint) || !validPayload(endpoint, payload)) {
       return { ok: false, error: { code: 'bad-request', message: 'Invalid update request.' } };
     }

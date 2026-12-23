@@ -1,9 +1,10 @@
+import { rootScope } from './root-scope.mjs';
+
 const peers = new WeakMap();
 
 /** One caller identity shared by the Host's session and command gateways. */
 export function harnessPeer(ctx) {
-  const scope = ctx?.root ?? ctx;
-  if (!scope || !['object', 'function'].includes(typeof scope)) return undefined;
+  const scope = rootScope(ctx);
   const cached = peers.get(scope);
   if (cached) return cached;
   const connection = ctx?.connection;
@@ -13,7 +14,7 @@ export function harnessPeer(ctx) {
   peers.set(scope, peer);
   ctx.effect?.(() => () => {
     if (peers.get(scope) === peer) peers.delete(scope);
-    return peer.dispose?.();
+    return peer.dispose();
   }, 'dsh-im: shared Harness caller');
   return peer;
 }

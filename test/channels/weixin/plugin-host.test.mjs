@@ -1,3 +1,4 @@
+import { managementFetch } from '../../fixtures/management-rpc.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
@@ -43,34 +44,40 @@ function controllerFixture() {
   return controller;
 }
 
-test('Host plugin registers the Weixin RPC channel as loopback-only', async () => {
+test('Host plugin accepts Harness-admitted LAN requests on the Weixin RPC channel by default', async () => {
   let registration;
   const dispose = async () => {};
   const ctx = {
-    connection: { rpc: { handle: (channel, handler, options) => {
+    connection: { fetch: managementFetch((channel, handler, options) => {
       registration = { channel, handler, options };
       return dispose;
-    } } },
+    }) },
   };
   const returned = await apply(ctx, { controller: controllerFixture() });
   assert.equal(returned, dispose);
   assert.equal(registration.channel, '/weixin');
-  assert.deepEqual(registration.options, { authority: 'loopback' });
+  assert.equal(registration.options.path, '/api/dsh-im/weixin');
+  assert.equal((await registration.handler('connection.status', {}, undefined, {
+    host: '192.168.1.100:3080', origin: 'http://192.168.1.100:3080',
+  })).ok, true);
 });
 
-test('Host plugin opts the Weixin RPC channel into trusted Host authorities', async () => {
+test('Host plugin preserves an explicit loopback restriction on the Weixin RPC channel', async () => {
   let registration;
   const ctx = {
-    connection: { rpc: { handle: (channel, handler, options) => {
+    connection: { fetch: managementFetch((channel, handler, options) => {
       registration = { channel, handler, options };
       return async () => {};
-    } } },
+    }) },
   };
   await apply(ctx, {
     controller: controllerFixture(),
-    rpcAuthority: 'trusted-host',
+    rpcAuthority: 'loopback',
   });
-  assert.deepEqual(registration.options, { authority: 'trusted-host' });
+  await assert.rejects(registration.handler('connection.status', {}, undefined, {
+    host: '192.168.1.100:3080', origin: 'http://192.168.1.100:3080',
+  }), /HTTP 403/);
+  assert.equal((await registration.handler('connection.status', {})).ok, true);
 });
 
 test('RPC returns QR data and verification states without exposing secret-shaped fields', async () => {
@@ -162,4 +169,83 @@ test('RPC sends a Weixin connection test only after reconnect reports the accoun
   assert.equal((await createWeixinRpcHandler(connected)(WEIXIN_ENDPOINTS.reconnectBot, {
     botId, sendTest: false,
   })).ok, false);
+});
+
+function bindingFixture(initial = {}) {
+  const sessions = { ...initial };
+  const writes = [];
+  const controller = {
+    ...controllerFixture(),
+    getSessionBinding: async (botId) => ({ botId, sessions: { ...sessions } }),
+    setSessionBinding: async (botId, { conversationKey, sessionId }) => {
+      writes.push([conversationKey, sessionId]);
+      sessions[conversationKey] = sessionId;
+      return { botId, conversationKey, sessionId };
+    },
+  };
+  return { controller, sessions, writes };
+}
+
+test('RPC reads and writes the conversation Session binding', async () => {
+  const botId = 'wx_0123456789abcdef01234567';
+  const key = 'p2p:o9cq804hwOnMsSHBxFvne5vh-Hqg@im.wechat';
+  const { controller, writes } = bindingFixture();
+  const handler = createWeixinRpcHandler(controller);
+  const signal = new AbortController().signal;
+
+  const before = await handler(WEIXIN_ENDPOINTS.getSessionBinding, { botId }, signal);
+  assert.equal(before.ok, true);
+  assert.deepEqual(before.value, { botId, sessions: {} });
+
+  const written = await handler(WEIXIN_ENDPOINTS.setSessionBinding, {
+    botId, conversationKey: key, sessionId: 'session-abc123',
+  }, signal);
+  assert.equal(written.ok, true);
+  assert.deepEqual(writes, [[key, 'session-abc123']]);
+
+  const single = await handler(WEIXIN_ENDPOINTS.getSessionBinding, {
+    botId, conversationKey: key,
+  }, signal);
+  assert.deepEqual(single.value, { botId, conversationKey: key, sessionId: 'session-abc123' });
+
+  const absent = await handler(WEIXIN_ENDPOINTS.getSessionBinding, {
+    botId, conversationKey: 'p2p:someone-else@im.wechat',
+  }, signal);
+  assert.equal(absent.value.sessionId, null);
+});
+
+test('RPC rejects malformed Session binding payloads', async () => {
+  const botId = 'wx_0123456789abcdef01234567';
+  const { controller, writes } = bindingFixture();
+  const handler = createWeixinRpcHandler(controller);
+  const signal = new AbortController().signal;
+  const rejects = [
+    [{}, WEIXIN_ENDPOINTS.setSessionBinding],
+    [{ botId, sessionId: 'session-abc123' }, WEIXIN_ENDPOINTS.setSessionBinding],
+    [{ botId, conversationKey: '', sessionId: 'session-abc123' }, WEIXIN_ENDPOINTS.setSessionBinding],
+    [{ botId, conversationKey: 'group:x', sessionId: 'session-abc123' }, WEIXIN_ENDPOINTS.setSessionBinding],
+    [{ botId, conversationKey: 'p2p:', sessionId: 'session-abc123' }, WEIXIN_ENDPOINTS.setSessionBinding],
+    [{ botId, conversationKey: '__proto__' }, WEIXIN_ENDPOINTS.getSessionBinding],
+    [{ botId, conversationKey: 'p2p:x', sessionId: 'has space' }, WEIXIN_ENDPOINTS.setSessionBinding],
+    [{ botId, conversationKey: 'p2p:x', sessionId: 'session-abc123', extra: 1 }, WEIXIN_ENDPOINTS.setSessionBinding],
+    [{ botId: 'not a valid id!', conversationKey: 'p2p:x' }, WEIXIN_ENDPOINTS.getSessionBinding],
+  ];
+  for (const [payload, endpoint] of rejects) {
+    const result = await handler(endpoint, payload, signal);
+    assert.equal(result.ok, false, `${endpoint} accepted ${JSON.stringify(payload)}`);
+    assert.equal(result.error.code, 'bad-request');
+  }
+  assert.deepEqual(writes, []);
+});
+
+test('RPC refuses Session binding endpoints the controller does not provide', async () => {
+  const handler = createWeixinRpcHandler(controllerFixture());
+  const botId = 'wx_0123456789abcdef01234567';
+  const signal = new AbortController().signal;
+  const read = await handler(WEIXIN_ENDPOINTS.getSessionBinding, { botId }, signal);
+  assert.equal(read.ok, false);
+  const write = await handler(WEIXIN_ENDPOINTS.setSessionBinding, {
+    botId, conversationKey: 'p2p:x', sessionId: 'session-abc123',
+  }, signal);
+  assert.equal(write.ok, false);
 });

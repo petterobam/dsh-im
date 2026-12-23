@@ -10,6 +10,8 @@ import {
   createOutboundArtifactTool,
 } from '../../../src/channels/shared/semantic/artifact.mjs';
 import { setImHostLanguage } from '../../../src/channels/shared/i18n.mjs';
+import { connectionTestTarget } from '../../../src/channels/shared/connection-test.mjs';
+import { newBotAccessPolicyFor } from '../../../plugin-src/host/channels/shared/access-policy-production.mjs';
 import {
   TELEGRAM_ACCESS_MODES,
   TelegramConfigStore,
@@ -23,13 +25,17 @@ import {
   inspectTelegramToken,
   validTelegramToken,
 } from '../../../src/channels/telegram/telegram-api.mjs';
-import { TelegramHarnessBridge } from '../../../src/channels/telegram/telegram-bridge.mjs';
+import {
+  TelegramHarnessBridge,
+  parseTelegramCardCallback,
+} from '../../../src/channels/telegram/telegram-bridge.mjs';
 import {
   TelegramBotClient,
   TelegramRuntime,
   TELEGRAM_COMMAND_MENU,
   normalizeTelegramUpdate,
   telegramCommandMenu,
+  telegramCommandMenuScopes,
   telegramInboundAllowed,
 } from '../../../src/channels/telegram/telegram-runtime.mjs';
 import { TelegramStateStore } from '../../../src/channels/telegram/state-store.mjs';
@@ -37,6 +43,9 @@ import {
   TELEGRAM_ENDPOINTS,
   createTelegramRpcHandler,
 } from '../../../plugin-src/host/channels/telegram/rpc.mjs';
+import { keepEventLoopAlive } from '../../helpers/loop-keeper.mjs';
+
+keepEventLoopAlive();
 
 const TOKEN = '123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef123456';
 
@@ -117,6 +126,10 @@ async function committedTelegramArtifact(t, {
       ],
     },
   };
+  t.after(registry.openConsumer(sessionId, `rpc-${suffix}`));
+  for (const event of agent.session.events) {
+    registry.observeSessionEvent(agent.session, event);
+  }
   await writeFile(join(workspace, fileName), content);
   const tool = createOutboundArtifactTool({ registry });
   const execution = {
@@ -221,10 +234,14 @@ test('Telegram API registers the command menu and commands-type menu button', as
     TELEGRAM_COMMAND_MENU.filter(({ command }) => ['presetlist', 'presets', 'preset'].includes(command)),
     [
       { command: 'presetlist', description: '列出可用 Agent Preset' },
-      { command: 'presets', description: '列出可用 Agent Preset' },
       { command: 'preset', description: '查看或设置新会话 Agent Preset' },
     ],
   );
+  // Aliases stay typeable but leave the native menu (batch 0).
+  for (const alias of ['ws', 'conversation', 'thread', 'workspaces', 'wsl',
+    'sessions', 'reasonings', 'presets']) {
+    assert.equal(TELEGRAM_COMMAND_MENU.some(({ command }) => command === alias), false, alias);
+  }
   assert.match(calls[0].url.pathname, /setMyCommands$/);
   assert.deepEqual(calls[0].body, { commands: TELEGRAM_COMMAND_MENU });
   assert.match(calls[1].url.pathname, /setChatMenuButton$/);
@@ -251,11 +268,11 @@ test('Telegram API registers the command menu and commands-type menu button', as
 });
 
 test('Telegram command menu follows the host language at runtime', () => {
-  assert.equal(TELEGRAM_COMMAND_MENU[0].description, '开启一个全新会话');
+  assert.equal(TELEGRAM_COMMAND_MENU[0].description, '开启一个全新会话（可带标题）');
   assert.equal(TELEGRAM_COMMAND_MENU.some(({ command }) => command === 'version'), true);
   setImHostLanguage('en');
   try {
-    assert.equal(telegramCommandMenu()[0].description, 'Start a brand-new Session');
+    assert.equal(telegramCommandMenu()[0].description, 'Start a brand-new session (with an optional title)');
   } finally {
     setImHostLanguage('zh');
   }
@@ -539,16 +556,6 @@ test('Telegram document errors retain provider details and use stable artifact r
     status: 400,
     code: 'artifact-too-large',
   }, {
-    body: {
-      ok: false,
-      error_code: 429,
-      description: 'Too Many Requests',
-      parameters: { retry_after: 7 },
-    },
-    status: 429,
-    code: 'artifact-rate-limited',
-    retryAfter: 7,
-  }, {
     body: { ok: false, error_code: 400, description: 'Bad Request: unsupported document' },
     status: 400,
     code: 'artifact-provider-rejected',
@@ -575,6 +582,39 @@ test('Telegram document errors retain provider details and use stable artifact r
       return true;
     });
   }
+});
+
+test('a rate-limited document send is retried and then reported as channel-rate-limit', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  let attempts = 0;
+  const api = new TelegramApi({
+    token: TOKEN,
+    fetchImpl: async () => {
+      attempts += 1;
+      return jsonResponse({
+        ok: false,
+        error_code: 429,
+        description: 'Too Many Requests',
+        parameters: { retry_after: 7 },
+      }, 429);
+    },
+  });
+  const delivery = api.sendDocument({
+    chatId: 123,
+    file: { fileName: 'result.bin', bytes: Buffer.from('result') },
+  }).then(() => null, (error) => error);
+  for (let waited = 0; waited < 3; waited += 1) {
+    await new Promise((resolve) => { setImmediate(resolve); });
+    t.mock.timers.tick(7_000);
+    await new Promise((resolve) => { setImmediate(resolve); });
+  }
+  const error = await delivery;
+  assert.equal(attempts, 4, 'one original call and three retries');
+  assert.equal(error.code, 'channel-rate-limit');
+  assert.equal(error.providerCode, 429);
+  assert.equal(error.status, 429);
+  assert.equal(error.retry_after, 7);
+  assert.equal(error.retryAfter, 7);
 });
 
 test('Telegram document delivery marks post-dispatch failures uncertain but preserves caller aborts', async () => {
@@ -1096,6 +1136,34 @@ test('Telegram normalizes private messages and requires an explicit group addres
   assert.deepEqual(topicTwo.reactionTarget, { chatId: -1001, messageId: 7 });
 });
 
+for (const field of ['text', 'caption']) {
+  test(`Telegram preserves Unicode offsets and username boundaries in ${field}`, () => {
+    for (const [input, expected] of [
+      ['İ @test_bot hello', 'İ  hello'],
+      ['İ @test_botX hello', 'İ @test_botX hello'],
+      ['İ @test_bot_2 hello', 'İ @test_bot_2 hello'],
+      ['İ @test_bot1 hello', 'İ @test_bot1 hello'],
+      ['İİ @TeSt_BoT /new', 'İİ  /new'],
+      ['😀İ @TEST_BOT, 你好', '😀İ , 你好'],
+      ['@test_bot İ @TeSt_BoT hello', 'İ  hello'],
+      ['İ @test_bot', 'İ'],
+      ['你好 @TeSt_BoT hello', '你好  hello'],
+      ['İ @other_bot hello', 'İ @other_bot hello'],
+    ]) {
+      const message = normalizeTelegramUpdate({
+        update_id: 1,
+        message: {
+          message_id: 1,
+          chat: { id: 88, type: 'private' },
+          from: { id: 42, is_bot: false },
+          [field]: input,
+        },
+      }, { botId: '123456789', username: 'test_bot' });
+      assert.equal(message.content, expected, `${field}: ${input}`);
+    }
+  });
+}
+
 test('Telegram maps one reply_to_message snapshot without expanding nested replies', () => {
   const replied = normalizeTelegramUpdate({
     update_id: 14,
@@ -1472,8 +1540,12 @@ test('Telegram runtime validates webhook state and starts a cancellable long pol
   const fakeApi = {
     getMe: async () => ({ id: 123456789, is_bot: true }),
     getWebhookInfo: async () => ({ url: '' }),
-    setMyCommands: async ({ commands }) => {
-      calls.push({ method: 'setMyCommands', commands });
+    deleteMyCommands: async ({ scope } = {}) => {
+      calls.push(scope ? { method: 'deleteMyCommands', scope } : { method: 'deleteMyCommands' });
+      return true;
+    },
+    setMyCommands: async ({ commands, scope }) => {
+      calls.push({ method: 'setMyCommands', commands, scope });
       return true;
     },
     setChatMenuButton: async ({ menuButton }) => {
@@ -1517,9 +1589,18 @@ test('Telegram runtime validates webhook state and starts a cancellable long pol
   assert.equal(proactiveCall.text, 'proactive-test');
   await runtime.stop();
   assert.equal(runtime.status.ready, false);
-  assert.deepEqual(calls[0], { method: 'setMyCommands', commands: TELEGRAM_COMMAND_MENU });
-  assert.deepEqual(calls[1], { method: 'setChatMenuButton', menuButton: COMMANDS_MENU_BUTTON });
-  assert.deepEqual(calls[2], { method: 'getUpdates', offset: -1, timeout: 0 });
+  const [privateMenu, groupMenu] = telegramCommandMenuScopes();
+  // Scoped lists first, legacy default-scope cleanup last (a failed scoped
+  // write must leave the previous menu in place).
+  assert.deepEqual(calls[0], {
+    method: 'setMyCommands', commands: privateMenu.commands, scope: { type: 'all_private_chats' },
+  });
+  assert.deepEqual(calls[1], {
+    method: 'setMyCommands', commands: groupMenu.commands, scope: { type: 'all_group_chats' },
+  });
+  assert.deepEqual(calls[2], { method: 'deleteMyCommands' });
+  assert.deepEqual(calls[3], { method: 'setChatMenuButton', menuButton: COMMANDS_MENU_BUTTON });
+  assert.deepEqual(calls[4], { method: 'getUpdates', offset: -1, timeout: 0 });
   await rm(directory, { recursive: true, force: true });
 });
 
@@ -1664,6 +1745,102 @@ test('Telegram runtime still starts when the command menu setup fails', async ()
     await runtime.stop();
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test('empty Telegram DM allowlist gives setup instructions before any command, download or session', async () => {
+  const state = memoryState();
+  const sent = [];
+  const calls = [];
+  let policy = newBotAccessPolicyFor('telegram');
+  let reads = 0;
+  const bridge = new TelegramHarnessBridge({
+    state,
+    accessPolicy: { getSettings() { reads += 1; return policy; } },
+    bot: new TelegramBotClient({ api: {
+      async sendMessage(request) { sent.push(request); return { message_id: 900 }; },
+      async setMessageReaction() { calls.push('reaction'); },
+    } }),
+    harness: {
+      async ensureRunning() { calls.push('health'); },
+      async createSession() { calls.push('create'); return 'unexpected'; },
+      async ask() { calls.push('ask'); },
+    },
+  });
+  const dm = (id, fields) => normalizeTelegramUpdate({
+    update_id: id,
+    message: {
+      message_id: id + 100, message_thread_id: 8,
+      chat: { id: 42, type: 'private' },
+      from: { id: 6087707998, is_bot: false },
+      ...fields,
+    },
+  }, { loadFile: async () => { calls.push('download'); } });
+
+  const first = dm(1, { text: 'hello from a new user' });
+  await Promise.all([bridge.accept(first), bridge.accept(first)]);
+  await bridge.accept(dm(2, { text: '/status' }));
+  await bridge.accept(dm(3, { photo: [{ file_id: 'not-downloaded' }] }));
+  assert.equal(sent.length, 3);
+  assert.equal(reads, 3, 'use the policy that denied each update, without a second read');
+  assert.deepEqual(sent.map((item) => item.replyToMessageId), [101, 102, 103]);
+  for (const { chatId, messageThreadId, text } of sent) {
+    assert.equal(chatId, 42);
+    assert.equal(messageThreadId, 8);
+    assert.match(text, /Telegram User ID\n6087707998\n/);
+    assert.match(text, /IM机器人 → Telegram → 更多设置 → 访问设置 → 私聊/);
+    assert.match(text, /白名单/);
+    assert.doesNotMatch(text, /hello from|not-downloaded/);
+  }
+  assert.deepEqual(calls, []);
+  assert.equal(bridge.status.messagesRejected, 3);
+  assert.equal(bridge.status.messagesReceived, 0);
+  assert.equal(connectionTestTarget(state), null);
+  assert.equal(state.sessionFor('direct:42:8'), null);
+
+  // A saved policy takes effect on the next update, with no runtime restart.
+  policy = newBotAccessPolicyFor('telegram', { allowedUsers: ['6087707998'] });
+  await bridge.accept(first);
+  await bridge.accept(dm(4, { from: { id: 55 }, text: 'unknown sender' }));
+  assert.equal(sent.length, 3);
+  await bridge.accept(dm(5, { text: '/help' }));
+  assert.equal(sent.length, 4);
+  assert.match(sent.at(-1).text, /\/help/);
+  assert.doesNotMatch(sent.at(-1).text, /6087707998/);
+});
+
+test('Telegram setup replies stay private and require a valid empty DM allowlist', async (t) => {
+  const sent = [];
+  let policy = newBotAccessPolicyFor('telegram');
+  const bridge = new TelegramHarnessBridge({
+    state: memoryState(), harness: {},
+    bot: { sendText: async (_target, text) => sent.push(text) },
+    accessPolicy: { getSettings: () => policy },
+  });
+  let id = 0;
+  const receive = (overrides = {}) => bridge.accept({
+    messageId: String(++id), senderId: '12345', kind: 'direct',
+    conversationId: '12345', replyTarget: { chatId: 12345 }, content: 'hi',
+    ...overrides,
+  });
+  await receive({ kind: 'group', addressed: true });
+  await receive({ kind: 'group', addressed: false });
+  await receive({ senderIsBot: true });
+  await receive({ senderId: '@not-a-user-id' });
+  policy = null;
+  await receive();
+  policy = { direct: { mode: 'allowlist', allowlist: { users: [] } } };
+  await receive();
+  assert.deepEqual(sent, []);
+
+  policy = newBotAccessPolicyFor('telegram');
+  t.after(() => setImHostLanguage('zh'));
+  setImHostLanguage('en');
+  await receive({ content: '/start' });
+  assert.match(sent[0], /12345[\s\S]*More settings → Access settings → Direct message/);
+  setImHostLanguage('ru');
+  await receive({ senderId: '67890', content: '/help' });
+  assert.match(sent[1], /67890[\s\S]*Другие настройки → Доступ → Личное сообщение/);
+  assert.doesNotMatch(sent[1], /12345/);
 });
 
 test('Telegram runtime enforces the unified direct and group access policy', async () => {
@@ -1954,6 +2131,9 @@ test('Telegram runtime keeps polling while a Harness question waits for its answ
       const messageId = nextOutboundMessageId;
       nextOutboundMessageId += 1;
       if (text.includes('请选择测试环境')) questionSent.resolve();
+      // Thinking-traces mode (default ON) delivers the final answer as a
+      // plain permanent message instead of a rich draft.
+      if (text === '已选择生产环境') finalReplySent.resolve();
       return { message_id: messageId };
     },
     sendRichMessageDraft: async () => true,
@@ -2069,4 +2249,344 @@ test('Telegram runtime keeps polling while a Harness question waits for its answ
     await runtime.stop();
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test('Telegram runtime answers a question from an inline-keyboard press', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-im-telegram-card-'));
+  const state = await new TelegramStateStore(join(directory, 'state.json')).load();
+  const questionSent = deferred();
+  const answerSubmitted = deferred();
+  const releaseTurn = deferred();
+  const finalReplySent = deferred();
+  const drafts = [];
+  const edits = [];
+  const sent = [];
+  const deleted = [];
+  const acknowledgements = [];
+  const keyboardEdits = [];
+  let answerUpdateDelivered = false;
+  let cardMessageId = null;
+  let pressedData = null;
+  let nextOutboundMessageId = 900;
+
+  const promptUpdate = {
+    update_id: 10,
+    message: {
+      message_id: 100,
+      chat: { id: 42, type: 'private' },
+      from: { id: 7, is_bot: false },
+      text: '请先询问测试环境',
+    },
+  };
+  const fakeApi = {
+    getMe: async () => ({ id: 123456789, is_bot: true }),
+    getWebhookInfo: async () => ({ url: '' }),
+    getUpdates: async ({ offset, timeout, signal }) => {
+      if (timeout === 0) return [];
+      if (offset <= 0) return [promptUpdate];
+      if (offset === 11) {
+        await questionSent.promise;
+        answerUpdateDelivered = true;
+        return [{
+          update_id: 11,
+          callback_query: {
+            id: 'cb-1',
+            from: { id: 7, is_bot: false, first_name: 'Wings' },
+            message: {
+              message_id: cardMessageId,
+              chat: { id: 42, type: 'private' },
+            },
+            data: pressedData,
+          },
+        }];
+      }
+      return new Promise((resolve, reject) => {
+        if (signal.aborted) {
+          reject(signal.reason);
+          return;
+        }
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+    },
+    sendChatAction: async () => true,
+    sendRichMessageDraft: async (payload) => { drafts.push(payload); return true; },
+    editMessageText: async (payload) => {
+      edits.push(payload);
+      return true;
+    },
+    sendRichMessage: async ({ richMessage }) => {
+      const messageId = nextOutboundMessageId;
+      nextOutboundMessageId += 1;
+      sent.push({ text: richMessage.markdown });
+      if (richMessage.markdown === '已选择生产环境') finalReplySent.resolve();
+      return { message_id: messageId };
+    },
+    deleteMessage: async ({ messageId }) => { deleted.push(messageId); return true; },
+    sendMessage: async ({ text, replyMarkup }) => {
+      const messageId = nextOutboundMessageId;
+      nextOutboundMessageId += 1;
+      sent.push({ text, replyMarkup });
+      if (replyMarkup) {
+        cardMessageId = messageId;
+        // Press the second option (生产环境) exactly as a client would.
+        pressedData = replyMarkup.inline_keyboard[1][0].callback_data;
+        questionSent.resolve();
+      }
+      return { message_id: messageId };
+    },
+    answerCallbackQuery: async (payload) => { acknowledgements.push(payload); return true; },
+    editMessageReplyMarkup: async (payload) => { keyboardEdits.push(payload); return true; },
+    setMessageReaction: async () => true,
+  };
+  const harness = {
+    ensureRunning: async () => true,
+    createSession: async () => 'session-card-interaction',
+    ask: async (sessionId, text, options) => {
+      assert.equal(text, '请先询问测试环境');
+      await options.onInteraction({
+        kind: 'question',
+        interactionId: 'telegram-card-question',
+        rpcId: 'telegram-card-question',
+        sessionId,
+        payload: {
+          type: 'question/requested',
+          sessionId,
+          questions: [{
+            id: 'environment',
+            question: '请选择测试环境',
+            options: [{ label: '测试环境' }, { label: '生产环境' }],
+          }],
+        },
+        respond: async (result) => {
+          assert.equal(answerUpdateDelivered, true);
+          answerSubmitted.resolve(result);
+          return { accepted: true };
+        },
+      });
+      await answerSubmitted.promise;
+      await releaseTurn.promise;
+      return '已选择生产环境';
+    },
+  };
+  const runtime = new TelegramRuntime({
+    config: {
+      botId: 'telegram_card',
+      thinkingTraces: false,
+      platformId: '123456789',
+      username: 'HarnessBot',
+    },
+    token: TOKEN,
+    harness,
+    state,
+    createApi: () => fakeApi,
+    logger: { error() {}, warn() {} },
+    allowedPrivateUserIds: ['7'],
+  });
+
+  try {
+    await runtime.start();
+    const submitted = await bounded(
+      answerSubmitted.promise,
+      'the button press did not submit a structured answer',
+    );
+    assert.deepEqual(submitted, {
+      ok: true,
+      value: {
+        sessionId: 'session-card-interaction',
+        answer: { answers: [{ id: 'environment', selected: ['生产环境'] }] },
+      },
+    });
+
+    // The question ships as a keyboard card, one button per option, each carrying
+    // the presentation nonce alongside its indexes.
+    const card = sent.find((entry) => entry.replyMarkup);
+    assert.ok(card, 'the question must be delivered with an inline keyboard');
+    const rows = card.replyMarkup.inline_keyboard;
+    assert.deepEqual(rows.map((row) => row[0].text), ['测试环境', '生产环境']);
+    const encoded = rows.map((row) => parseTelegramCardCallback(row[0].callback_data));
+    assert.ok(encoded.every(Boolean), 'every button must encode a press');
+    assert.deepEqual(encoded.map((entry) => entry.questionIndex), [0, 0]);
+    assert.deepEqual(encoded.map((entry) => entry.optionIndex), [0, 1]);
+    assert.equal(new Set(encoded.map((entry) => entry.nonce)).size, 1, 'one card, one identity');
+    assert.match(card.text, /请选择测试环境/);
+
+    // The press is acknowledged, and its keyboard is retired so it cannot replay.
+    // acceptCallback runs detached from the poll loop, so let its tail settle.
+    await bounded((async () => {
+      while (acknowledgements.length === 0 || keyboardEdits.length === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    })(), 'the press was never acknowledged or its keyboard retired');
+    assert.equal(acknowledgements.length, 1);
+    assert.equal(acknowledgements[0].callbackQueryId, 'cb-1');
+    assert.match(acknowledgements[0].text, /生产环境/);
+    assert.equal(keyboardEdits.length, 1);
+    assert.equal(keyboardEdits[0].chatId, 42);
+    assert.equal(keyboardEdits[0].messageId, cardMessageId);
+    assert.deepEqual(keyboardEdits[0].replyMarkup, { inline_keyboard: [] });
+
+    await bounded((async () => {
+      while (state.cursor() !== 12) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    })(), 'the cursor did not advance past the press update');
+    assert.equal(state.hasSeen('11'), true);
+    assert.equal(sent[0].text, '正在处理…');
+    releaseTurn.resolve();
+    await bounded(finalReplySent.promise, 'the answer was not sent as a new message');
+    assert.equal(drafts.length, 0);
+    assert.equal(edits.length, 0, 'the answer never rewrites the placeholder');
+    assert.deepEqual(deleted, [900], 'the finished turn drops its placeholder');
+  } finally {
+    releaseTurn.resolve();
+    await runtime.stop();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('Telegram private placeholder streams keep controls responsive and ordinary follow-ups queued', async (t) => {
+  for (const action of ['stop', 'steer', 'follow-up']) {
+    await t.test(action, async () => {
+      const state = memoryState();
+      await state.setSession('direct:42:66', 'session-private-controls');
+      const started = deferred();
+      const release = deferred();
+      const asked = [];
+      const controls = [];
+      const sent = [];
+      const edits = [];
+      const deleted = [];
+      const drafts = [];
+      let promptControl;
+      let running = false;
+      const session = {
+        sessionExists: async () => true,
+        ask: async (text, options) => {
+          asked.push(text);
+          if (asked.length > 1) return 'follow-up answer';
+          promptControl = options.control;
+          running = true;
+          await options.onUpdate({ type: 'tool', name: 'bash' });
+          started.resolve();
+          try {
+            await release.promise;
+            return 'final answer';
+          } finally {
+            running = false;
+          }
+        },
+        stopActiveTurn: async (control) => {
+          controls.push({ control });
+          assert.equal(running, true);
+          const error = new Error('stopped');
+          error.code = 'turn-stopped';
+          release.reject(error);
+          return true;
+        },
+        steerActiveTurn: async (text, control) => {
+          controls.push({ text, control });
+          assert.equal(running, true);
+          return true;
+        },
+      };
+      const client = new TelegramBotClient({
+        api: {
+          sendChatAction: async () => true,
+          setMessageReaction: async () => true,
+          sendMessage: async (payload) => { sent.push(payload); return { message_id: 900 + sent.length }; },
+          sendRichMessage: async (payload) => {
+            sent.push({ ...payload, text: payload.richMessage?.markdown });
+            return { message_id: 900 + sent.length };
+          },
+          editMessageText: async (payload) => { edits.push(payload); return true; },
+          deleteMessage: async (payload) => { deleted.push(payload.messageId); return true; },
+          sendRichMessageDraft: async (payload) => { drafts.push(payload); return true; },
+        },
+        logger: { warn() {} },
+      });
+      const bridge = new TelegramHarnessBridge({
+        bot: client, state, thinkingTraces: false,
+        harness: { workspaceSession: () => session },
+        logger: { warn() {}, error() {} },
+      });
+      const incoming = (id, text) => normalizeTelegramUpdate({
+        update_id: id,
+        message: { message_id: id, message_thread_id: 66,
+          chat: { id: 42, type: 'private' }, from: { id: 42 }, text },
+      }, { botId: '123456789' });
+      const prompt = bridge.accept(incoming(100, 'long task'));
+      let followUp;
+      try {
+        await bounded(started.promise, 'the original prompt did not start');
+        assert.equal(drafts.length, 0, 'the running turn must never block the composer with a Draft');
+        assert.equal(sent.length, 1);
+        assert.equal(sent[0].messageThreadId, 66);
+        assert.equal(edits[0].messageId, 901);
+        if (action === 'follow-up') {
+          followUp = bridge.accept(incoming(101, 'ordinary follow-up'));
+          await new Promise((resolve) => setImmediate(resolve));
+          assert.deepEqual(asked, ['long task']);
+          assert.equal(running, true);
+          release.resolve();
+          await bounded(Promise.all([prompt, followUp]), 'queued follow-up did not complete');
+          assert.deepEqual(asked, ['long task', 'ordinary follow-up']);
+          assert.equal(controls.length, 0);
+          assert.equal(sent.length, 5, 'one placeholder and one answer per prompt, plus the queue receipt');
+          assert.match(sent[1].text, /已排队/);
+          assert.deepEqual(sent.map((entry) => entry.text).filter((text) => !/已排队/.test(text)),
+            ['正在处理…', 'final answer', '正在处理…', 'follow-up answer'],
+            'every turn answers in its own message');
+          assert.deepEqual(edits.map((entry) => entry.messageId), [901],
+            'progress stays on the placeholder');
+          assert.deepEqual(deleted, [901, 904], 'every finished turn drops its placeholder');
+        } else {
+          await bounded(bridge.accept(incoming(101, action === 'stop' ? '/stop' : '/steer add ANDROID_OK')),
+            'control command waited for the ordinary prompt queue');
+          assert.deepEqual(controls[0].control, promptControl);
+          assert.deepEqual(asked, ['long task']);
+          if (action === 'steer') {
+            assert.equal(controls[0].text, 'add ANDROID_OK');
+            assert.equal(running, true);
+            release.resolve();
+          }
+          await bounded(prompt, 'the original prompt did not settle');
+          assert.ok(sent.some(({ text }) => text.includes(action === 'stop' ? '已请求停止当前任务' : '已提交补充指令')));
+          assert.equal(sent.at(-1).text, action === 'stop' ? '已停止。' : 'final answer',
+            'the terminal message is a new message, not a placeholder edit');
+          assert.deepEqual(edits.map((entry) => entry.messageId), [901],
+            'progress stays on the placeholder');
+          assert.deepEqual(deleted, [901], 'the finished turn drops its placeholder');
+        }
+        assert.equal(drafts.length, 0);
+      } finally {
+        release.resolve();
+        await Promise.allSettled([prompt, followUp]);
+      }
+    });
+  }
+});
+
+test('Telegram private placeholder creation failure still delivers the final answer once', async () => {
+  const calls = [];
+  let asks = 0;
+  const client = new TelegramBotClient({
+    api: {
+      sendChatAction: async () => true,
+      sendMessage: async () => { calls.push('placeholder'); throw new Error('placeholder unavailable'); },
+      sendRichMessage: async () => { calls.push('final'); return { message_id: 901 }; },
+      sendRichMessageDraft: async () => { calls.push('draft'); return true; },
+    },
+  });
+  const bridge = new TelegramHarnessBridge({
+    bot: client, state: memoryState(), thinkingTraces: false,
+    harness: { createSession: async () => 'session-fallback', ask: async () => { asks += 1; return 'final'; } },
+    logger: { warn() {}, error() {} },
+  });
+  const receipt = await bridge.accept(normalizeTelegramUpdate({
+    update_id: 100,
+    message: { message_id: 100, chat: { id: 42, type: 'private' }, from: { id: 42 }, text: 'hello' },
+  }, { botId: '123456789' }));
+  assert.equal(asks, 1);
+  assert.deepEqual(calls, ['placeholder', 'final']);
+  assert.equal(receipt.deliveryOutcome, 'sent');
 });

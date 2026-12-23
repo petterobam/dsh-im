@@ -1,4 +1,9 @@
+import { captureGroupHistory, groupHistoryEntry } from '../shared/group-history.mjs';
+import { extractConnectionEvidence, createConnectionDiagnostics, atConnectionStage } from '../shared/connection-error.mjs';
 import { createEditableMessageStream, splitMessageText } from '../shared/editable-message-stream.mjs';
+import { chunkMarkdownText } from '../shared/markdown-chunks.mjs';
+import { renderPipeTablesAsCode } from '../shared/markdown-tables.mjs';
+import { createTextDeliveryBlock } from '../shared/semantic/delivery.mjs';
 import { fetchFileStream } from '../shared/file-download.mjs';
 import { fetchImageBuffer } from '../shared/image-prompt.mjs';
 import { t } from '../shared/i18n.mjs';
@@ -66,7 +71,10 @@ function gatewayCloseError(code) {
 
 function stripBotMention(text, botId) {
   if (typeof text !== 'string') return '';
-  return text.replace(new RegExp(`<@!?${botId}>`, 'g'), '').trim();
+  return text
+    .split(`<@${botId}>`).join('')
+    .split(`<@!${botId}>`).join('')
+    .trim();
 }
 
 function cleanThreadName(message, botId) {
@@ -149,7 +157,7 @@ async function sendThreadUncertainNotice(api, normalized, signal) {
     await api.createMessage({
       channelId: normalized.replyTarget.channelId,
       replyToMessageId: normalized.replyTarget.replyToMessageId,
-      content: 'Thread 创建结果暂时无法确认。若已创建，请在对应 Thread 中重试；若未创建，请稍后重新 @机器人。',
+      content: t('Thread 创建结果暂时无法确认。若已创建，请在对应 Thread 中重试；若未创建，请稍后重新 @机器人。'),
       signal,
     });
   } catch (error) {
@@ -335,6 +343,41 @@ export function normalizeDiscordMessage(message, botId, {
   };
 }
 
+/**
+ * Normalize one component press (`INTERACTION_CREATE`, type 3) into the shape
+ * the shared bridge's `acceptCallback` already understands. Returns null for
+ * interaction kinds this channel does not answer (modals, autocomplete), so an
+ * unrelated interaction can never reach the question/approval bookkeeping.
+ */
+export function normalizeDiscordComponentInteraction(interaction) {
+  if (Number(interaction?.type) !== 3) return null;
+  const channelId = String(interaction?.channel_id ?? '');
+  const messageId = String(interaction?.message?.id ?? '');
+  const data = typeof interaction?.data?.custom_id === 'string'
+    ? interaction.data.custom_id : '';
+  // Guild presses carry the user on `member`; a DM press carries it directly.
+  const sender = interaction?.member?.user ?? interaction?.user;
+  const senderId = String(sender?.id ?? '');
+  const interactionId = String(interaction?.id ?? '');
+  const interactionToken = String(interaction?.token ?? '');
+  if (!channelId || !messageId || !data || !senderId || !interactionId || !interactionToken) {
+    return null;
+  }
+  return {
+    // The callback endpoint authenticates with the interaction token, so both
+    // halves travel together to the acknowledgement call.
+    callbackQueryId: `${interactionId}|${interactionToken}`,
+    data,
+    senderId,
+    senderIsBot: sender?.bot === true,
+    messageId,
+    conversationId: channelId,
+    kind: interaction.guild_id ? 'group' : 'direct',
+    replyTarget: { channelId, messageId },
+    providerMessageId: messageId,
+  };
+}
+
 export async function resolveDiscordMessageRoute(message, botId, {
   api,
   channel,
@@ -424,10 +467,23 @@ export class DiscordBotClient {
     this.#signal = signal;
   }
 
-  async sendText(target, text) {
+  sendText(target, text) {
+    return this.#sendText(target, text, false);
+  }
+
+  sendDelivery(target, value) {
+    const block = createTextDeliveryBlock(value);
+    return this.#sendText(target, block.text, block.format === 'markdown');
+  }
+
+  async #sendText(target, text, markdown) {
     const notice = !this.#deliveredNotices.has(target) && target?.notice
       ? String(target.notice) : null;
-    const chunks = splitMessageText(notice ? `${notice}\n\n${text}` : text, 1_900);
+    // Discord has no table syntax; a pipe table would arrive as collapsed plain
+    // text. Render it as monospace rows before chunking so a table is never
+    // split between its header and its body.
+    const body = markdown ? renderPipeTablesAsCode(text) : text;
+    const chunks = (markdown ? chunkMarkdownText : splitMessageText)(notice ? `${notice}\n\n${body}` : body, 1_900);
     const providerMessageIds = [];
     for (const [index, chunk] of chunks.entries()) {
       const result = await this.#api.createMessage({
@@ -476,8 +532,13 @@ export class DiscordBotClient {
   async openStream(target) {
     const notice = !this.#deliveredNotices.has(target) && target?.notice
       ? String(target.notice) : null;
-    const decorate = (content) => notice ? `${notice}\n\n${content}` : content;
+    let rotated = false;
+    const decorate = (content) => notice && !rotated ? `${notice}\n\n${content}` : content;
     const stream = createEditableMessageStream({
+      // Discord markdown needs structure-aware cuts: chunkMarkdownText closes a
+      // fenced code block on every chunk, so a rendered table cannot leak an
+      // opening fence into the next message.
+      split: chunkMarkdownText,
       limit: notice ? 1_800 : 1_900,
       create: async (content) => {
         const message = await this.#api.createMessage({
@@ -502,7 +563,100 @@ export class DiscordBotClient {
       }),
       messageIdForResult: (message) => message?.id,
     });
-    return stream.start();
+    await stream.start();
+    // Convert on the full body the stream is about to cut, not on each chunk:
+    // a table split by the chunker would lose its alignment row.
+    return {
+      get messageId() { return stream.messageId; },
+      get providerMessageIds() { return stream.providerMessageIds; },
+      beforeInteraction: async (interactionTarget) => {
+        // The bridge stamps a copy of the target for the stream, but posts
+        // questions on the original route. Its notice is already visible.
+        if (notice && interactionTarget) this.#deliveredNotices.add(interactionTarget);
+        await stream.rotate(t('⤵️ 最终结果见下方'));
+        rotated = true;
+      },
+      update: (text) => stream.update(renderPipeTablesAsCode(text)),
+      finish: async (text) => {
+        try {
+          await stream.finish(renderPipeTablesAsCode(text));
+        } catch (error) {
+          // After rotation the first chunk can itself be a POST. Replaying
+          // the whole answer on a lost ACK or failed tail duplicates it.
+          // An explicitly deleted preview (Unknown Message) can be replaced.
+          if (!rotated || Number(error?.providerCode) === 10008 || this.#signal?.aborted) throw error;
+          return {
+            deliveryOutcome: error?.status >= 400 && error.status < 500 ? 'failed' : 'unknown',
+            reason: typeof error?.code === 'string' && error.code.trim() ? error.code : 'discord-send-failed',
+          };
+        }
+      },
+      cancel: () => stream.cancel(),
+    };
+  }
+
+  /**
+   * Deliver a card whose components carry the interaction payloads. Kept
+   * separate from sendText so a component failure can be caught and degraded to
+   * the plain-text approval by the caller without losing the text itself.
+   */
+  async sendInteractionCard(target, { text, components, replyToMessageId } = {}) {
+    const result = await this.#api.createMessage({
+      channelId: target.channelId,
+      content: text,
+      components,
+      replyToMessageId: replyToMessageId ?? target.replyToMessageId,
+      signal: this.#signal,
+    });
+    return {
+      providerMessageIds: typeof result?.id === 'string' && result.id ? [result.id] : [],
+    };
+  }
+
+  /** Rewrite a card's text and components in one message edit. */
+  async editInteractionCard(target, providerMessageId, { text, components } = {}) {
+    return this.#api.editMessage({
+      channelId: target.channelId,
+      messageId: providerMessageId,
+      content: text,
+      components,
+      signal: this.#signal,
+    });
+  }
+
+  /**
+   * Update only what the caller names; anything else stays as delivered. The
+   * shared bridge also calls this with a Telegram-shaped `markup` to retire a
+   * keyboard, which Discord represents by clearing its components.
+   */
+  async updateInteractionCard(target, providerMessageId, { text, components } = {}) {
+    const body = {
+      channelId: target.channelId,
+      messageId: providerMessageId,
+      components: Array.isArray(components) ? components : [],
+      signal: this.#signal,
+    };
+    if (typeof text === 'string') body.content = text;
+    await this.#api.editMessage(body);
+  }
+
+  /**
+   * Stop the interaction a press created. Discord requires the acknowledgement
+   * within three seconds: a deferral (type 6) keeps the message open for the
+   * follow-up edit, while a notice becomes an ephemeral message the channel
+   * never has to clean up.
+   */
+  async answerInteractionCallback(callbackQueryId, notice) {
+    const [interactionId, interactionToken] = String(callbackQueryId ?? '').split('|');
+    if (!interactionId || !interactionToken) return;
+    const text = typeof notice === 'string' ? notice.trim() : '';
+    await this.#api.createInteractionResponse({
+      interactionId,
+      interactionToken,
+      type: text ? 4 : 6,
+      ...(text ? { data: { content: text, flags: 64 } } : {}),
+      signal: this.#signal,
+    });
   }
 
   #operationSignal(signal) {
@@ -529,8 +683,10 @@ export class DiscordRuntime {
   #harness;
   #state;
   #contextEnhancement;
+  #groupHistory;
   #accessPolicy;
   #logger;
+  #diagnostics;
   #replyTimeoutMs;
   #connectTimeoutMs;
   #createApi;
@@ -561,6 +717,7 @@ export class DiscordRuntime {
     harness,
     state,
     contextEnhancement,
+    groupHistory,
     accessPolicy,
     logger = console,
     replyTimeoutMs = 600_000,
@@ -578,8 +735,9 @@ export class DiscordRuntime {
     this.#harness = harness;
     this.#state = state;
     this.#contextEnhancement = contextEnhancement;
+    this.#groupHistory = groupHistory;
     this.#accessPolicy = accessPolicy;
-    this.#logger = logger;
+    this.#logger = logger; this.#diagnostics = createConnectionDiagnostics({ channel: 'discord', logger });
     this.#replyTimeoutMs = replyTimeoutMs;
     this.#connectTimeoutMs = connectTimeoutMs;
     this.#createApi = createApi;
@@ -598,6 +756,19 @@ export class DiscordRuntime {
       throw error;
     }
     return this.#bridge.sendConnectionTest(text);
+  }
+
+  async presentSessionSyncApproval(target, interaction, options = {}) {
+    if (!this.#status.ready || !this.#bridge) return false;
+    const channelId = target?.route?.channelId;
+    const channel = await this.#api.getChannel({ channelId, signal: options.signal });
+    const actor = channel?.type === 1 && channel.recipients?.length === 1
+      ? channel.recipients[0]?.id : '';
+    if (!actor) return false;
+    return this.#bridge.presentSessionSyncApproval(interaction, {
+      key: options.key, actor, validate: options.validate,
+      send: (text) => this.sendProactiveText(target, text),
+    }, options);
   }
 
   async sendProactiveText(target, text, options = {}) {
@@ -636,8 +807,8 @@ export class DiscordRuntime {
     this.#routing.clear();
     this.#status.startedAt = new Date().toISOString();
     this.#status.connectionState = 'connecting';
-    this.#status.lastError = null;
-    await this.#harness.ensureRunning();
+    this.#status.lastError = null; this.#status.error = null; this.#diagnostics.clear();
+    await atConnectionStage('harness.check', () => this.#harness.ensureRunning());
     this.#status.harnessReachable = true;
     const controller = new AbortController();
     this.#abortController = controller;
@@ -669,7 +840,7 @@ export class DiscordRuntime {
         await Promise.race([
           this.#openSocket(false),
           new Promise((_, reject) => {
-            timer = setTimeout(() => reject(new Error('Discord Gateway did not become ready in time')), this.#connectTimeoutMs);
+            timer = setTimeout(() => reject(Object.assign(new Error('Discord Gateway did not become ready in time'), { code: 'ETIMEDOUT', timeoutMs: this.#connectTimeoutMs })), this.#connectTimeoutMs);
           }),
         ]);
       } finally {
@@ -679,7 +850,8 @@ export class DiscordRuntime {
     } catch (error) {
       this.#status.ready = false;
       this.#status.connectionState = 'failed';
-      this.#status.lastError = error?.message ?? String(error);
+      this.#status.error = this.#diagnostics.report(error, { operation: 'connection.restore', reuse: true, botId: this.#config?.botId, automatic: true }).publicError;
+      this.#status.lastError = this.#status.error.message;
       await this.stop();
       throw error;
     }
@@ -702,7 +874,7 @@ export class DiscordRuntime {
         this.#status.connectionState = 'connected';
         this.#status.lastCheckedAt = now;
         this.#status.lastConnectedAt = now;
-        this.#status.lastError = null;
+        this.#status.lastError = null; this.#status.error = null; this.#diagnostics.clear();
         resolve();
       };
       addSocketListener(socket, 'message', (event) => {
@@ -787,7 +959,19 @@ export class DiscordRuntime {
               if (generation !== this.#generation || this.#stopped) return;
               this.#logger.error?.(
                 `[dsh-im:discord] bot ${this.#config.botId} message handling failed:`,
-                error,
+                extractConnectionEvidence(error).details,
+              );
+            });
+          }
+        } else if (packet.t === 'INTERACTION_CREATE') {
+          const callback = normalizeDiscordComponentInteraction(packet.d);
+          const bridge = this.#bridge;
+          if (callback && bridge && typeof bridge.acceptCallback === 'function') {
+            void bridge.acceptCallback(callback).catch((error) => {
+              if (generation !== this.#generation || this.#stopped) return;
+              this.#logger.error?.(
+                `[dsh-im:discord] bot ${this.#config.botId} interaction handling failed:`,
+                extractConnectionEvidence(error).details,
               );
             });
           }
@@ -804,7 +988,8 @@ export class DiscordRuntime {
         const error = gatewayCloseError(Number(event.code) || 0);
         this.#status.ready = false;
         this.#status.connectionState = 'connecting';
-        this.#status.lastError = error.message;
+        this.#status.error = this.#diagnostics.report(error, { operation: 'connection.monitor', botId: this.#config?.botId, automatic: true }).publicError;
+        this.#status.lastError = this.#status.error.message;
         if (!settled) {
           settled = true;
           reject(error);
@@ -815,9 +1000,11 @@ export class DiscordRuntime {
         }
         this.#scheduleReconnect();
       });
-      addSocketListener(socket, 'error', () => {
+      addSocketListener(socket, 'error', (event) => {
+        const error = event?.error ?? new Error('WebSocket error');
         if (generation !== this.#generation || this.#stopped) return;
-        this.#status.lastError = 'Discord Gateway WebSocket error';
+        this.#status.error = this.#diagnostics.report(error, { operation: 'connection.monitor', botId: this.#config?.botId, automatic: true }).publicError;
+        this.#status.lastError = this.#status.error.message;
       });
     });
   }
@@ -831,6 +1018,9 @@ export class DiscordRuntime {
     const messageId = String(message?.id ?? '');
     if (!messageId || this.#state.hasSeen(messageId)) return;
     const preflight = normalizeDiscordMessage(message, this.#config.platformId);
+    if (preflight) await captureGroupHistory(this.#groupHistory, preflight, groupHistoryEntry('discord', message, preflight, {
+      groupName: this.#channels.get(String(message.channel_id))?.name,
+    }), { logger: this.#logger });
     let accessDecision;
     if (preflight?.kind === 'group' && preflight.addressed === true
       && preflight.senderIsBot !== true) {
@@ -854,13 +1044,14 @@ export class DiscordRuntime {
         this.#contextEnhancement,
         message.guild_id ? 'group' : 'direct',
       );
+      const busyMessageMode = this.#harness.currentBusyMessageMode?.() ?? 'queue';
       const pendingRoute = resolveDiscordMessageRoute(message, this.#config.platformId, {
         api: this.#api,
         channel: this.#channels.get(String(message.channel_id)),
         signal: this.#abortController?.signal,
         onChannel: (resolved) => this.#rememberChannel(resolved),
       });
-      route = { pendingRoute, contextSnapshot };
+      route = { pendingRoute, contextSnapshot, busyMessageMode };
       this.#routing.set(messageId, route);
       void pendingRoute.finally(() => {
         if (this.#routing.get(messageId) === route) this.#routing.delete(messageId);
@@ -869,8 +1060,10 @@ export class DiscordRuntime {
     try {
       const normalized = await route.pendingRoute;
       if (normalized) {
+        normalized.groupHistory = preflight?.groupHistory;
         await bridge.accept(normalized, {
           contextSnapshot: route.contextSnapshot,
+          busyMessageMode: route.busyMessageMode,
           ...(accessDecision ? { accessDecision } : {}),
         });
       }
@@ -928,7 +1121,7 @@ export class DiscordRuntime {
       this.#reconnectTimer = null;
       void this.#openSocket(Boolean(this.#sessionId)).catch((error) => {
         if (this.#stopped) return;
-        this.#logger.warn?.('[dsh-im:discord] Gateway reconnect failed:', error);
+        this.#logger.warn?.('[dsh-im:discord] Gateway reconnect failed:', extractConnectionEvidence(error).details);
         this.#scheduleReconnect();
       });
     }, delay);
@@ -952,7 +1145,7 @@ export class DiscordRuntime {
     try {
       if (socket && socket.readyState < 2) socket.close(1000, 'Plugin stopped');
     } catch (error) {
-      this.#logger.warn?.(`[dsh-im:discord] bot ${this.#config.botId} failed to close Gateway:`, error);
+      this.#logger.warn?.(`[dsh-im:discord] bot ${this.#config.botId} failed to close Gateway:`, extractConnectionEvidence(error).details);
     }
     await Promise.race([
       bridge?.waitForIdle() ?? Promise.resolve(),

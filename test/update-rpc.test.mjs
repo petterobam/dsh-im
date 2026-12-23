@@ -1,3 +1,4 @@
+import { managementFetch } from './fixtures/management-rpc.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createUpdateRpcHandler, installUpdateRpc } from '../plugin-src/host/update-rpc.mjs';
@@ -19,16 +20,36 @@ test('update RPC rejects arbitrary commands, paths, profiles, sources and invali
   assert.deepEqual(calls, []);
 });
 
-test('update RPC keeps local authority even when other management uses trusted-host', () => {
-  const calls = [];
-  const service = { close: async () => {} };
-  const ctx = {
-    connection: { rpc: { handle: (...args) => calls.push(args) } },
-    effect: () => {},
-  };
-  installUpdateRpc(ctx, { service, runtime: {} });
-  assert.equal(calls[0][0], '/dsh-im');
-  assert.deepEqual(calls[0][2], { authority: 'loopback' });
+test('update RPC stays local, uses the management transport, and refuses npm self-update', async () => {
+  for (const authority of [undefined, 'trusted-host', 'loopback']) {
+    let call;
+    const ctx = {
+      connection: { fetch: managementFetch((channel, handler) => {
+        assert.equal(channel, '/dsh-im');
+        call = handler;
+      }) },
+      effect: () => {},
+    };
+    installUpdateRpc(ctx, { authority });
+    for (const host of ['192.168.1.100:3080', 'trusted.example']) {
+      await assert.rejects(
+        call('update.status', {}, undefined, { host, origin: `http://${host}` }),
+        /HTTP 403/,
+      );
+    }
+    const status = await call('update.status', {}, undefined, {
+      host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080',
+    });
+    assert.equal(status.ok, true);
+    assert.equal(status.value.runningVersion, status.value.latestVersion);
+    assert.equal(status.value.canInstall, false);
+    assert.equal(status.value.blockedReason, 'source-install');
+    const install = await call('update.install', { checkId: 'confirmed', requestId: 'request' }, undefined, {
+      host: 'localhost', origin: 'http://localhost',
+    });
+    assert.equal(install.ok, false);
+    assert.equal(install.error.code, 'unsupported-runtime');
+  }
 });
 
 test('update RPC returns only safe codes for unanticipated runtime errors', async () => {
@@ -53,14 +74,18 @@ test('aborting a submitted browser request does not cancel the Host installation
 
 test('Host update initialization failure leaves all channel activations available', async () => {
   const calls = [];
-  const channels = ['Feishu', 'Weixin', 'Dingtalk', 'Wecom', 'Qq', 'Slack', 'Telegram', 'Discord', 'Whatsapp', 'Office'];
+  const channels = ['Feishu', 'Weixin', 'Dingtalk', 'Wecom', 'WecomApp', 'Qq', 'Slack', 'Telegram', 'Discord', 'Whatsapp', 'IMessage', 'Email', 'Matrix', 'Office'];
   const internals = Object.fromEntries(channels.map((channel) => [`apply${channel}`, async () => calls.push(channel)]));
   internals.installUpdateRpc = () => { throw new Error('updater unavailable'); };
   internals.installDeliveryRpc = () => {};
   internals.installInboundTtlRpc = () => {};
+  internals.installDeliverySyncRpc = () => {};
+  internals.installSidebarSettingsRpc = () => {};
+  internals.installHostLanguage = () => undefined;
+  internals.installHostLanguageRpc = () => {};
   const errors = [];
   await createImHostPlugin(internals).apply({
-    connection: { rpc: {} }, logger: { error: (...args) => errors.push(args) },
+    connection: { fetch: { register: () => () => {} } }, logger: { error: (...args) => errors.push(args) },
   });
   assert.deepEqual(calls, channels);
   assert.equal(errors.length, 1);

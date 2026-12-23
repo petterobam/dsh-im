@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -10,6 +10,7 @@ import {
   deriveDingtalkBotIdentity,
   deriveDingtalkSenderKey,
 } from '../../../src/channels/dingtalk/config-store.mjs';
+import { assertRestrictiveMode } from '../../support/filesystem.mjs';
 
 async function temporaryConfig(t) {
   const directory = await mkdtemp(join(tmpdir(), 'dsh-dingtalk-config-'));
@@ -55,7 +56,7 @@ test('config persists only clientId, derived secretRef, and approvedSenders with
   ]);
   assert.equal('botId' in document.bots[0], false);
   assert.equal('clientSecret' in document.bots[0], false);
-  assert.equal((await stat(path)).mode & 0o777, 0o600);
+  await assertRestrictiveMode(path, 0o600);
 
   const reloaded = await new DingtalkConfigStore(path).load();
   assert.deepEqual(reloaded.get(identity.botId), {
@@ -69,6 +70,20 @@ test('config persists only clientId, derived secretRef, and approvedSenders with
       approvedAt: '2026-08-15T00:00:00.000Z',
     }],
   });
+});
+
+test('streaming cards are opt-out per bot and the default leaves no extra stored field', async (t) => {
+  const path = await temporaryConfig(t);
+  const store = await new DingtalkConfigStore(path).load();
+  const first = deriveDingtalkBotIdentity('one');
+  const second = deriveDingtalkBotIdentity('two');
+  await store.save({ ...first, clientId: 'one', streamingCard: false });
+  await store.save({ ...second, clientId: 'two' });
+  const reloaded = await new DingtalkConfigStore(path).load();
+  assert.equal(reloaded.get(first.botId).streamingCard, false);
+  assert.equal(reloaded.get(second.botId).streamingCard, undefined);
+  await reloaded.save({ ...reloaded.get(first.botId), streamingCard: true });
+  assert.doesNotMatch(await readFile(path, 'utf8'), /streamingCard/);
 });
 
 test('config rejects a persisted secret or a non-derived secret reference', async (t) => {

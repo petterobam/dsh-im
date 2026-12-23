@@ -1,6 +1,11 @@
+import { BusyMessageDispatcher, canAutomaticallySteer } from '../shared/busy-message-dispatcher.mjs';
+import { SESSION_NAV_HELP_LINES } from '../shared/command-catalog.mjs';
+import { imageInputLimits } from '../shared/image-input-policy.mjs';
+import { imageDownloadLimitMessage } from '../shared/image-prompt.mjs';
 import { createDeferredDeliveryCoordinator, deferredOutcomeText } from '../shared/deferred-delivery-coordinator.mjs';
-import { generateReqId } from '@wecom/aibot-node-sdk';
+import { decryptFile, generateReqId } from '@wecom/aibot-node-sdk';
 import { randomUUID } from 'node:crypto';
+import { wecomSendDiagnostic, wecomSendError } from './send-error.mjs';
 import {
   parseWecomMenu, wecomList, wecomMenu, wecomMenuText, wecomSettings, wecomTemplateCard,
 } from './wecom-cards.mjs';
@@ -17,7 +22,11 @@ import {
   isBatchInputCommand,
 } from '../shared/batch-input.mjs';
 import { runCompactCommand } from '../shared/compact-command.mjs';
+import { isSharedLocalCommand } from '../shared/command-permission.mjs';
+import { isClearCommand, runClearCommand } from '../shared/clear-command.mjs';
+import { isResetCommand, runResetCommand } from '../shared/reset-command.mjs';
 import { isHistoryCommand, runHistoryCommand } from '../shared/history-command.mjs';
+import { isPermissionCommand, runPermissionCommand } from '../shared/permission-command.mjs';
 import {
   isControlCommand,
   runControlCommand,
@@ -30,9 +39,18 @@ import {
   isPresetCommand,
   runPresetCommand,
 } from '../shared/preset-command.mjs';
-import { runWorkspaceCommand, workspacePathSnapshot } from '../shared/workspace-command.mjs';
+import { conversationSessionWorkspace, runWorkspaceCommand, workspacePathSnapshot } from '../shared/workspace-command.mjs';
 import { askInWorkspaceSession } from '../shared/workspace-session.mjs';
-import { captureContextEnhancement, enhanceContextContent } from '../shared/context-enhancement.mjs';
+import {
+  isSessionNavCommand,
+  runSessionNavTextCommand,
+} from '../shared/session-nav-command.mjs';
+import { createConversationSession, isNewCommand, newCommandTitle } from '../shared/new-command.mjs';
+import {
+  captureContextEnhancement,
+  captureContextEnhancementSource,
+  enhanceContextContent,
+} from '../shared/context-enhancement.mjs';
 import {
   hasInboundImages,
   ImagePromptError,
@@ -54,7 +72,6 @@ import {
   createDeliveryReceipt,
 } from '../shared/semantic/delivery.mjs';
 import {
-  channelDeliveryFailure,
   clearLastMessageFailure,
   messageFailureText,
   setLastMessageFailure,
@@ -64,6 +81,7 @@ import {
   evaluateInboundAccess,
 } from '../shared/inbound-access.mjs';
 import { t } from '../shared/i18n.mjs';
+import { createWecomStreamSupervisor } from './stream-supervisor.mjs';
 
 const DEFAULT_FILE_UPLOAD_TIMEOUT_MS = 120_000;
 
@@ -76,13 +94,18 @@ function helpText() {
     t('/menu 或 /m  打开可点击的功能菜单'),
     t('/new  开启一个全新会话'),
     t('/compact  压缩当前会话的较早上下文'),
+    t('/clear  清空当前会话上下文（保留 Session 绑定和历史记录）'),
+    t('/permissionlist  按序号列出权限档位'),
+    t('/permission [序号或完整ID]  查看或切换当前会话权限'),
     t('/history [数量]  查看最近历史消息（默认 3 条，最多 5 条）'),
     t('/workspace 工作区序号或绝对路径  切换工作区'),
     t('/workspacelist  列出工作区绝对路径'),
     t('/ws、/wsl、/workspaces  工作区命令别名'),
     t('/sessionlist 或 /sessions [工作区序号或绝对路径]  列出会话 ID 和标题'),
+    t('/sessionlist --all  跨工作区汇总会话（每个工作区默认显示 10 个，可用 --limit N 调整）'),
     t('/sessionlist --limit N  仅列出当前工作区前 N 个会话'),
-    t('/session Session ID 或当前工作区序号  将当前聊天绑定到指定会话'),
+    t('/session Session ID、当前工作区序号或标题关键词  将当前聊天绑定到指定会话'),
+    ...SESSION_NAV_HELP_LINES.map((line) => t(line)),
     t('/models  按序号列出所有可用模型'),
     t('/reasoninglist 或 /reasonings  按序号列出当前模型可用推理等级'),
     t('/reasoning [序号、等级ID或 --default]  查看或切换当前推理等级'),
@@ -145,10 +168,9 @@ function messageText(frame) {
     : text;
 }
 
-function imageContents(frame) {
-  const body = bodyOf(frame);
-  if (body.msgtype === 'image') return [body.image];
-  if (body.msgtype !== 'mixed' || !Array.isArray(body.mixed?.msg_item)) return [];
+function imageContents(body) {
+  if (body?.msgtype === 'image') return [body.image];
+  if (body?.msgtype !== 'mixed' || !Array.isArray(body.mixed?.msg_item)) return [];
   return body.mixed.msg_item
     .filter((item) => item?.msgtype === 'image')
     .map((item) => item.image);
@@ -176,32 +198,122 @@ function quoteAttachments(quote) {
     .map(() => ({ kind: 'image' }));
 }
 
-function replyReferenceForBody(body) {
+// A quoted file arrives with its own download url and aeskey (see
+// QuoteContent.file in @wecom/aibot-node-sdk), so it can be read exactly like a
+// file attached to the current message.
+function quotedFileSources(client, quote, options = {}) {
+  if (quote?.msgtype !== 'file') return [];
+  const file = quote.file;
+  if (!file || typeof file !== 'object') return [];
+  const source = fileSource(client, file, options);
+  return source ? [source] : [];
+}
+
+function replyReferenceForBody(body, client, options = {}) {
   const quote = body?.quote;
   if (!quote || typeof quote !== 'object') return null;
   const content = messageContentText(quote);
   const attachments = quoteAttachments(quote);
+  const files = quotedFileSources(client, quote, options);
   const supported = ['text', 'image', 'mixed', 'voice', 'file'].includes(quote.msgtype);
   return {
     ...(content ? { content } : {}),
     ...(attachments.length > 0 ? { attachments } : {}),
+    ...(files.length > 0 ? { files } : {}),
     ...(!content && attachments.length === 0
       ? { unavailableReason: supported ? 'not-delivered' : 'unsupported' }
       : {}),
   };
 }
 
-function imageSource(client, image) {
+// The WeCom SDK downloads media through axios. On Hosts where that request ends
+// up on the Node HTTP client every https URL fails with
+// 'Protocol "https:" not supported. Expected "http:"', which loses the whole
+// inbound attachment. Keep the SDK path (it owns the AES key handling) and only
+// take over when it reports that protocol mismatch.
+const UNSUPPORTED_DOWNLOAD_PROTOCOL = /not supported\. Expected "http:"/u;
+
+function isUnsupportedDownloadProtocol(error) {
+  const seen = new Set();
+  let current = error;
+  while (current && typeof current === 'object' && !seen.has(current)) {
+    seen.add(current);
+    if (current.code === 'ERR_INVALID_PROTOCOL') return true;
+    if (typeof current.message === 'string' && UNSUPPORTED_DOWNLOAD_PROTOCOL.test(current.message)) {
+      return true;
+    }
+    current = current.cause;
+  }
+  return false;
+}
+
+async function discardResponseBody(response) {
+  try {
+    await response?.body?.cancel?.();
+  } catch {
+    // Preserve the original download failure.
+  }
+}
+
+function contentDispositionName(header) {
+  const value = nonEmptyString(header);
+  if (!value) return undefined;
+  const raw = value.match(/filename\*=UTF-8''([^;\s]+)/iu)?.[1]
+    ?? value.match(/filename="?([^";\s]+)"?/iu)?.[1];
+  if (!raw) return undefined;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+async function fetchWecomMedia(url, { fetchImpl = fetch, signal } = {}) {
+  const target = new URL(url);
+  if (target.protocol !== 'https:') {
+    throw new Error('Enterprise WeChat media download must use HTTPS');
+  }
+  const response = await fetchImpl(target, { method: 'GET', signal, redirect: 'follow' });
+  if (!response?.ok) {
+    await discardResponseBody(response);
+    throw new Error(
+      `Enterprise WeChat media download failed with HTTP ${response?.status ?? 'unknown'}`,
+    );
+  }
+  return {
+    buffer: Buffer.from(await response.arrayBuffer()),
+    filename: contentDispositionName(response.headers?.get?.('content-disposition')),
+  };
+}
+
+async function downloadWecomMedia(client, url, aeskey, options = {}) {
+  if (typeof client?.downloadFile === 'function') {
+    try {
+      return await client.downloadFile(url, aeskey);
+    } catch (error) {
+      if (!isUnsupportedDownloadProtocol(error)) throw error;
+      options.logger?.warn?.(
+        '[wecom] SDK media download fell back to fetch:',
+        error?.message ?? error,
+      );
+    }
+  }
+  const downloaded = await fetchWecomMedia(url, options);
+  if (!aeskey) return downloaded;
+  return { ...downloaded, buffer: decryptFile(downloaded.buffer, aeskey) };
+}
+
+function imageSource(client, image, options = {}) {
   const url = nonEmptyString(image?.url);
   if (!url) return null;
   const aeskey = nonEmptyString(image?.aeskey) ?? undefined;
   return {
-    async load({ signal, maxBytes }) {
+    async load({ signal, maxBytes } = {}) {
       signal?.throwIfAborted();
-      if (typeof client?.downloadFile !== 'function') {
-        throw new Error('Enterprise WeChat image download is unavailable');
-      }
-      const result = await client.downloadFile(url, aeskey);
+      const result = await downloadWecomMedia(client, url, aeskey, {
+        ...options,
+        signal,
+      });
       signal?.throwIfAborted();
       const raw = result?.buffer;
       if (!Buffer.isBuffer(raw) && !(raw instanceof Uint8Array)) {
@@ -212,7 +324,7 @@ function imageSource(client, image) {
         throw new ImagePromptError(
           'image-too-large',
           `Enterprise WeChat image exceeds ${maxBytes} bytes`,
-          t('图片超过 5 MB，请压缩后重试。'),
+          imageDownloadLimitMessage(maxBytes),
         );
       }
       return { data, name: result?.filename };
@@ -220,7 +332,7 @@ function imageSource(client, image) {
   };
 }
 
-function fileSource(client, file) {
+function fileSource(client, file, options = {}) {
   const url = nonEmptyString(file?.url);
   if (!url) return null;
   const aeskey = nonEmptyString(file?.aeskey) ?? undefined;
@@ -228,10 +340,10 @@ function fileSource(client, file) {
     name: nonEmptyString(file?.filename ?? file?.file_name ?? file?.name) ?? 'file',
     async load({ signal } = {}) {
       signal?.throwIfAborted();
-      if (typeof client?.downloadFile !== 'function') {
-        throw new Error('Enterprise WeChat file download is unavailable');
-      }
-      const result = await client.downloadFile(url, aeskey);
+      const result = await downloadWecomMedia(client, url, aeskey, {
+        ...options,
+        signal,
+      });
       signal?.throwIfAborted();
       const raw = result?.buffer ?? result?.data;
       if (!Buffer.isBuffer(raw) && !(raw instanceof Uint8Array)) {
@@ -245,13 +357,17 @@ function fileSource(client, file) {
   };
 }
 
-export function wecomInboundMessage(frame, client) {
+export function wecomInboundMessage(frame, client, options = {}) {
   const body = bodyOf(frame);
-  const replyTo = replyReferenceForBody(body);
+  const replyTo = replyReferenceForBody(body, client, options);
   return {
     content: messageText(frame),
-    images: imageContents(frame).map((image) => imageSource(client, image)).filter(Boolean),
-    files: fileContents(frame).map((file) => fileSource(client, file)).filter(Boolean),
+    images: imageContents(body)
+      .map((image) => imageSource(client, image, options))
+      .filter(Boolean),
+    files: fileContents(frame)
+      .map((file) => fileSource(client, file, options))
+      .filter(Boolean),
     ...(replyTo ? { replyTo } : {}),
   };
 }
@@ -276,12 +392,26 @@ function prefetchInboundFiles(message, signal) {
   };
 }
 
-function prefetchInboundImages(message, signal) {
+function prefetchQuotedFiles(message, signal) {
+  const files = message?.replyTo?.files;
+  if (!Array.isArray(files) || files.length === 0) return message;
+  return {
+    ...message,
+    replyTo: { ...message.replyTo, files: prefetchInboundFiles({ files }, signal).files },
+  };
+}
+
+function prefetchInboundImages(message, signal, limitsPromise) {
   if (!hasInboundImages(message)) return message;
   return {
     ...message,
     images: message.images.map((source) => {
-      const download = source.load({ signal, maxBytes: MAX_IMAGE_BYTES });
+      const download = Promise.resolve(limitsPromise).then((limits) => {
+        if (message.images.length > limits.maxImages) throw new ImagePromptError(
+          'too-many-images', 'Too many inbound images',
+          t('一次最多只能处理 {maxImages} 张图片。', { maxImages: limits.maxImages }));
+        return source.load({ signal, maxBytes: limits.maxDownloadBytes });
+      });
       // The conversation queue may not consume this promise immediately. Keep
       // an attached rejection handler while preserving the original outcome.
       download.catch(() => undefined);
@@ -297,7 +427,7 @@ function prefetchInboundImages(message, signal) {
             throw new ImagePromptError(
               'image-too-large',
               `Enterprise WeChat image exceeds ${maxBytes} bytes`,
-              t('图片超过 5 MB，请压缩后重试。'),
+              imageDownloadLimitMessage(maxBytes),
             );
           }
           return result;
@@ -321,6 +451,25 @@ function imageQueueFullMessage(message) {
       },
     })),
   };
+}
+
+function quotedImageGuidance(message) {
+  const lines = [];
+  const directCount = message.images.length;
+  const quotedCount = message.quotedImages?.length ?? 0;
+  if (quotedCount > 0) {
+    if (directCount > 0) lines.push(t('图片 {indexes} 来自当前消息。', {
+      indexes: Array.from({ length: directCount }, (_, index) => index + 1).join(', '),
+    }));
+    lines.push(t('图片 {indexes} 来自被引用消息。图片序号与本轮附件清单一致。', {
+      indexes: Array.from({ length: quotedCount }, (_, index) => directCount + index + 1).join(', '),
+    }));
+  }
+  if (message.missingQuotedImageCount > 0) lines.push(t(
+    '有 {count} 张引用图片未提供可下载资源，未附上这些图片；需要看图时请用户重新发送。',
+    { count: message.missingQuotedImageCount },
+  ));
+  return lines.join('\n');
 }
 
 function interactionReplyText(frame) {
@@ -550,10 +699,13 @@ export class WecomHarnessBridge {
   #status;
   #logger;
   #replyTimeoutMs;
+  #streamRotateAfterMs;
+  #streamSilentProbeMs;
   #generateReqId;
   #signal;
   #fileUploadTimeoutMs;
   #queues = new Map();
+  #busyMessages = new BusyMessageDispatcher();
   #pendingInteractions = new Map();
   #interactionKeys = new Map();
   // Keep the accepted configuration through the existing queue/reply lifecycle.
@@ -566,6 +718,7 @@ export class WecomHarnessBridge {
   #menus = new Map();
   #eventIds = new Set();
   #cardFrames = new WeakSet();
+  #fetchImpl;
 
   constructor({
     client,
@@ -576,9 +729,12 @@ export class WecomHarnessBridge {
     status = createWecomBridgeStatus(),
     logger = console,
     replyTimeoutMs = 600_000,
+    streamRotateAfterMs = 510_000,
+    streamSilentProbeMs = 120_000,
     generateStreamId = generateReqId,
     fileUploadTimeoutMs = DEFAULT_FILE_UPLOAD_TIMEOUT_MS,
     signal,
+    fetchImpl = globalThis.fetch,
   }) {
     if (!client || typeof client.replyStream !== 'function' || typeof client.sendMessage !== 'function') {
       throw new TypeError('Enterprise WeChat client is required');
@@ -595,9 +751,12 @@ export class WecomHarnessBridge {
     this.#status = status;
     this.#logger = logger;
     this.#replyTimeoutMs = replyTimeoutMs;
+    this.#streamRotateAfterMs = streamRotateAfterMs;
+    this.#streamSilentProbeMs = streamSilentProbeMs;
     this.#generateReqId = generateStreamId;
     this.#fileUploadTimeoutMs = Math.min(fileUploadTimeoutMs, DEFAULT_FILE_UPLOAD_TIMEOUT_MS);
     this.#signal = signal;
+    this.#fetchImpl = fetchImpl;
     this.#deferred = createDeferredDeliveryCoordinator({ harness, state, signal, logger,
       deliver: (entry, outcome) => this.#deliverDeferredOutcome(entry, outcome),
     });
@@ -608,26 +767,25 @@ export class WecomHarnessBridge {
     return structuredClone(this.#status);
   }
 
-  #mainMenu() {
-    return wecomMenu({
-      workspace: this.#harness.currentWorkspace?.(),
-      workspaces: [[t('更多选项…'), '/menu workspaces']],
+  #inboundMessage(frame) {
+    return wecomInboundMessage(frame, this.#client, {
+      fetchImpl: this.#fetchImpl,
+      logger: this.#logger,
     });
   }
 
-  async #showMain(frame, { welcome = false } = {}) {
+  async #showMain(frame) {
+    const previousFailure = this.#status.lastMessageError;
     const key = conversationKey(frame);
     const workspace = this.#harness.currentWorkspace?.();
     const sessionId = this.#state.sessionFor(key);
-    // The welcome reply has a five-second deadline. Show immediate controls,
-    // then load the selectors independently of that reply window.
-    if (welcome) await this.#sendMenu(frame, this.#mainMenu(), { welcome: true });
     const options = { signal: this.#signal };
     const settled = await Promise.allSettled([
       workspacePathSnapshot(this.#harness, options),
-      this.#harness.listWorkspaceSessions?.(workspace, options),
+      conversationSessionWorkspace(this.#harness, key, options)
+        .then((path) => this.#harness.listWorkspaceSessions?.(path, options)),
       (async () => {
-        const session = sessionId ? this.#harness.workspaceSession?.(sessionId) : null;
+        const session = sessionId ? this.#harness.workspaceSession?.(sessionId, key) : null;
         return typeof session?.models === 'function'
           ? session.models(options) : this.#harness.listModels?.(options);
       })(),
@@ -649,11 +807,20 @@ export class WecomHarnessBridge {
       currentPreset: currentPreset ? `/preset ${/^\d+$/u.test(currentPreset) ? 'id:' : ''}${currentPreset}` : '/preset --default',
       presetLabel: settings?.agentPresetCatalog?.items.find((item) => item.id === currentPreset)?.label,
     });
-    await this.#sendMenu(frame, settingsMenu, { active: welcome });
-    if (welcome) return;
+    await this.#sendMenu(frame, settingsMenu);
     await this.#sendMenu(frame, wecomMenu({ workspace,
       workspaces: (paths?.paths ?? (workspace ? [workspace] : [])).map((path) => [path, `/workspace ${path}`]),
     }), { active: true });
+    this.#clearMenuFailure(previousFailure);
+  }
+
+  #clearMenuFailure(previousFailure) {
+    // Do not clear a model failure or one recorded by a concurrent request.
+    if (previousFailure?.reason === 'WECOM_MENU_DELIVERY'
+      && this.#status.lastMessageError === previousFailure) {
+      clearLastMessageFailure(this.#status);
+      this.#status.lastError = null;
+    }
   }
 
   #rememberMenu(frame, menu) {
@@ -670,27 +837,26 @@ export class WecomHarnessBridge {
     return wecomTemplateCard(menu, taskId);
   }
 
-  async #sendMenu(frame, menu, { welcome = false, active = false } = {}) {
+  async #sendMenu(frame, menu, { active = false } = {}) {
     this.#signal?.throwIfAborted();
     const body = bodyOf(frame);
     const chatId = body.chattype === 'group' ? body.chatid : body.from.userid;
     const card = this.#rememberMenu(frame, menu);
+    const operation = active || this.#cardFrames.has(frame) ? 'sendMessage' : 'replyTemplateCard';
     try {
-      if (welcome) {
-        await this.#client.replyWelcome(frame, { msgtype: 'template_card', template_card: card });
-      } else if (active || this.#cardFrames.has(frame)) {
+      if (active || this.#cardFrames.has(frame)) {
         await this.#client.sendMessage(chatId, { msgtype: 'template_card', template_card: card });
       } else {
         await this.#client.replyTemplateCard(frame, card);
       }
-    } catch (error) {
-      this.#menus.delete(card.task_id);
-      this.#logger.warn?.('[dsh-im:wecom] menu delivery failed; using text:', error);
-      if (welcome) {
-        await this.#client.replyWelcome(frame, { msgtype: 'text', text: { content: wecomMenuText(menu) } });
-      } else {
-        await this.#sendImmediate(frame, chatId, wecomMenuText(menu));
-      }
+    } catch (cause) {
+      const error = wecomSendError(cause, operation);
+      // A timed-out card may already be visible and must remain usable.
+      if (error.code !== 'channel-delivery-uncertain') this.#menus.delete(card.task_id);
+      // Only a definite card rejection can safely fall back to text.
+      if (error.code !== 'channel-delivery-failed' || error.providerCode === undefined) throw error;
+      this.#logger.warn?.('[dsh-im:wecom] menu delivery failed; using text:', wecomSendDiagnostic(error));
+      await this.#sendImmediate(frame, chatId, wecomMenuText(menu));
     }
   }
 
@@ -705,7 +871,10 @@ export class WecomHarnessBridge {
     task = this.#processEvent(frame).catch((error) => {
       if (this.#signal?.aborted) return;
       this.#status.lastError = error?.message ?? String(error);
-      this.#logger.warn?.('[dsh-im:wecom] menu event failed:', error);
+      const failure = setLastMessageFailure(this.#status, error, {
+        reason: error?.wecomOperation ? 'wecom-menu-delivery' : undefined,
+      });
+      this.#logger.warn?.(`[dsh-im:wecom] menu event failed [${failure.referenceId}]`, wecomSendDiagnostic(error));
     }).finally(() => {
       this.#eventIds.delete(id);
       this.#commandTasks.delete(task);
@@ -718,7 +887,7 @@ export class WecomHarnessBridge {
     const body = bodyOf(frame);
     const senderId = nonEmptyString(body.from?.userid);
     const type = body.event?.eventtype;
-    if (!senderId || !['enter_chat', 'template_card_event'].includes(type)) return;
+    if (!senderId || type !== 'template_card_event') return;
     const chattype = body.chattype ?? (body.chatid ? 'group' : 'single');
     if (!['single', 'group'].includes(chattype) || (chattype === 'group' && !body.chatid)) return;
     const normalized = { ...frame, body: { ...body, chattype } };
@@ -727,17 +896,13 @@ export class WecomHarnessBridge {
       conversationType: chattype === 'single' ? 'direct' : 'group', senderIds: senderId, isCommand: true,
     });
     if (!access.allowed) {
-      if (type === 'template_card_event' && access.reason === 'command-not-allowed') {
+      if (access.reason === 'command-not-allowed') {
         await this.#sendActive(chatId, t(COMMAND_PERMISSION_DENIED_MESSAGE));
       }
       return;
     }
     await this.#state.markSeen(body.msgid);
     const key = conversationKey(normalized);
-    if (type === 'enter_chat') {
-      if (chattype === 'single') await this.#showMain(normalized, { welcome: true });
-      return;
-    }
     // Live callbacks nest these fields; older SDK examples show them flat.
     const callback = body.event.template_card_event ?? body.event;
     const entry = this.#menus.get(callback.task_id);
@@ -781,7 +946,7 @@ export class WecomHarnessBridge {
     const navigation = commands.find((command) => parseWecomMenu(command));
     if (navigation) commands = [navigation];
     if (!navigation && entry.workspace !== this.#harness.currentWorkspace?.()) {
-      await this.#sendActive(chatId, t('工作区已变化，请从新菜单重新选择。'));
+      await this.#sendActive(chatId, t('工作区已变化，请发送 /m 重新打开菜单后选择。'));
     } else {
       for (const [index, command] of commands.entries()) {
         const commandFrame = { ...normalized, body: { ...normalized.body,
@@ -792,16 +957,13 @@ export class WecomHarnessBridge {
       }
       if (!commands.length) await this.#sendActive(chatId, t('设置未改变。'));
     }
-    if (!navigation) {
-      this.#cardFrames.add(normalized);
-      await this.#showMain(normalized);
-    }
   }
 
   async #runMenuCommand(frame, text, _harness, _state, key) {
     const menu = parseWecomMenu(text);
     const options = { signal: this.#signal };
     if (menu) {
+      const previousFailure = this.#status.lastMessageError;
       let content;
       if (menu.section === 'main') {
         await this.#showMain(frame);
@@ -813,7 +975,8 @@ export class WecomHarnessBridge {
         let description = '';
         if (menu.section === 'sessions') {
           title = t('📋 会话列表');
-          const listed = await this.#harness.listWorkspaceSessions(this.#harness.currentWorkspace(), options);
+          const workspace = await conversationSessionWorkspace(this.#harness, key, options);
+          const listed = await this.#harness.listWorkspaceSessions(workspace, options);
           entries = listed.sessions.map((session) => [
             `${session.sessionId === this.#state.sessionFor(key) ? '✓ ' : ''}${session.title || t('暂无标题')}`,
             `/session ${session.sessionId}`,
@@ -825,7 +988,7 @@ export class WecomHarnessBridge {
         } else if (menu.section === 'models') {
           title = t('🧠 切换模型');
           const sessionId = this.#state.sessionFor(key);
-          const session = sessionId ? this.#harness.workspaceSession?.(sessionId) : null;
+          const session = sessionId ? this.#harness.workspaceSession?.(sessionId, key) : null;
           const catalog = typeof session?.models === 'function'
             ? await session.models(options) : await this.#harness.listModels(options);
           entries = catalog.groups.flatMap((group) => group.models.map((model) => [
@@ -846,6 +1009,7 @@ export class WecomHarnessBridge {
         content = wecomList({ title, entries, description, ...menu });
       }
       await this.#sendMenu(frame, content);
+      this.#clearMenuFailure(previousFailure);
       return { messages: [] };
     }
     const command = text.toLowerCase();
@@ -859,10 +1023,12 @@ export class WecomHarnessBridge {
       return { message: t('当前任务仍在运行，请先停止任务或等待任务完成后再开启新会话。') };
     }
     if (command === '/new') {
-      await this.#state.clearSession(key);
-      return { message: t('已开启新会话。请发送你的问题。') };
+      const created = await createConversationSession({ state: this.#state, harness: this.#harness, key });
+      return { message: created.failed ? t('暂时无法创建新会话，请稍后重试。') : t('已开启新会话。请发送你的问题。') };
     }
     return await runWorkspaceCommand(text, this.#harness, key)
+      ?? await runClearCommand(text, this.#harness, this.#state, key, options)
+      ?? await runResetCommand(text, this.#harness, this.#state, key, options)
       ?? await runCompactCommand(text, this.#harness, this.#state, key, options);
   }
 
@@ -881,7 +1047,7 @@ export class WecomHarnessBridge {
 
     const key = conversationKey(frame);
     const pending = this.#pendingInteractions.get(key);
-    const commandMessage = wecomInboundMessage(frame, this.#client);
+    const commandMessage = this.#inboundMessage(frame);
     const commandText = nonEmptyString(commandMessage.content) ?? '';
     const conversationType = body.chattype === 'single' ? 'direct' : 'group';
     const access = evaluateInboundAccess(this.#accessPolicy, {
@@ -890,7 +1056,8 @@ export class WecomHarnessBridge {
       text: commandText,
       hasImages: hasInboundImages(commandMessage),
       hasFiles: hasInboundFiles(commandMessage),
-      ...(parseWecomMenu(commandText) && !hasInboundImages(commandMessage) && !hasInboundFiles(commandMessage)
+      ...(isPermissionCommand(commandText)
+        || (parseWecomMenu(commandText) && !hasInboundImages(commandMessage) && !hasInboundFiles(commandMessage))
         ? { isCommand: true } : {}),
     });
     if (!access.allowed) {
@@ -901,6 +1068,14 @@ export class WecomHarnessBridge {
       this.#contextEnhancement,
       conversationType,
     ));
+    // Persist who spoke here last, so the delivery suggestions can name the
+    // speaker and the moment without replaying any message text. WeCom frames
+    // carry no display name, so only the sender id and timestamp are kept.
+    // Fire-and-forget: a slow state write must not delay the reply path.
+    void Promise.resolve(this.#state.rememberAuthor?.(key, { senderId, isBot: false }))
+      .catch((error) => {
+        this.#logger.warn?.(`[dsh-im:wecom] unable to remember the conversation author: ${error?.message ?? error}`);
+      });
     if (body.chattype === 'single') {
       rememberConnectionTestTarget(this.#state, { chatId });
     }
@@ -932,6 +1107,9 @@ export class WecomHarnessBridge {
               ...body,
               msgtype: 'text',
               text: { content: result.prompt },
+              // The submission is exactly the collected text, so a quote on the
+              // command itself must not become part of it.
+              quote: undefined,
             },
           }, messageId, key, { batchSubmission: result });
         }
@@ -941,7 +1119,10 @@ export class WecomHarnessBridge {
     const menuCommand = !hasInboundImages(commandMessage) && !hasInboundFiles(commandMessage)
       && (parseWecomMenu(commandText) || ['/help', '/status', '/new'].includes(commandText.toLowerCase())
         || this.#cardFrames.has(frame));
-    const commandRunner = isHistoryCommand(commandText) ? runHistoryCommand
+    const commandRunner = isClearCommand(commandText) ? runClearCommand
+      : isResetCommand(commandText) ? runResetCommand
+      : isPermissionCommand(commandText) ? runPermissionCommand
+      : isHistoryCommand(commandText) ? runHistoryCommand
       : hasInboundFiles(commandMessage) ? null : isControlCommand(commandText)
       ? runControlCommand
       : (isModelCommand(commandText)
@@ -960,10 +1141,15 @@ export class WecomHarnessBridge {
       ).catch((error) => {
         if (error?.code === 'turn-stopped' || this.#signal?.aborted) return;
         this.#status.lastError = error?.message ?? String(error);
-        const failure = setLastMessageFailure(this.#status, error);
+        const failure = setLastMessageFailure(this.#status, error, {
+          reason: parseWecomMenu(commandText) && error?.wecomOperation ? 'wecom-menu-delivery' : undefined,
+        });
         this.#logger.error?.(
           `[dsh-im:wecom] failed to process a command [${failure.referenceId}]`,
+          wecomSendDiagnostic(error),
         );
+        if (this.#cardFrames.has(frame) && error?.wecomOperation
+          && error.code !== 'channel-delivery-failed') return;
         return this.#sendImmediate(frame, chatId, messageFailureText(failure))
           .catch(() => undefined);
       }).finally(() => {
@@ -1033,7 +1219,23 @@ export class WecomHarnessBridge {
       pending.queue = current;
       return current;
     }
-    return this.#enqueueMessage(frame, messageId, key);
+    return this.#busyMessages.dispatch({
+      key, messageId, text: commandText,
+      eligible: () => isNativeWecomText(frame) && !hasReplyReference(commandMessage)
+        && !parseWecomMenu(commandText) && !this.#cardFrames.has(frame)
+        && canAutomaticallySteer(this.#accessPolicy, conversationType, senderId),
+      harness: this.#harness, state: this.#state, status: this.#status,
+      signal: this.#signal, control: { owner: this, key }, logger: this.#logger,
+      acceptedMessageIds: this.#acceptedMessageIds,
+      pendingInteraction: () => this.#pendingInteractions.has(key) || this.#approvals.hasPending(key),
+      enhancement: {
+        snapshot: this.#acceptedMessageIds.get(messageId),
+        source: () => ({ channel: 'wecom', senderId, chatId }),
+      },
+      isQueued: () => this.#queues.has(key),
+      enqueue: (options) => this.#enqueueMessage(frame, messageId, key, options),
+      send: (reply) => this.#sendImmediate(frame, chatId, reply),
+    });
   }
 
   #enqueueMessage(frame, messageId, key, {
@@ -1044,19 +1246,34 @@ export class WecomHarnessBridge {
     // WeCom image URLs expire after five minutes, while a conversation turn
     // may legally stay queued longer. Start the authenticated SDK download as
     // soon as the validated callback is accepted, then consume it in order.
-    const inboundMessage = wecomInboundMessage(frame, this.#client);
-    const imageCount = inboundMessage.images.length;
+    const inboundMessage = prefetchQuotedFiles(this.#inboundMessage(frame), this.#signal);
+    const directCount = inboundMessage.images.length;
+    const quoteContents = isSharedLocalCommand(inboundMessage.content, {
+      hasImages: hasInboundImages(inboundMessage),
+      hasFiles: hasInboundFiles(inboundMessage),
+    }) ? [] : imageContents(bodyOf(frame).quote);
+    const quotedImages = quoteContents.map((image) => imageSource(this.#client, image)).filter(Boolean);
+    const combinedMessage = { ...inboundMessage, images: [...inboundMessage.images, ...quotedImages] };
+    const imageCount = combinedMessage.images.length;
     let reservedImages = 0;
-    let preparedMessage = inboundMessage;
+    let preparedMessage = combinedMessage;
     if (imageCount > 0) {
       if (this.#prefetchedImageCount + imageCount <= MAX_PREFETCHED_IMAGES) {
         reservedImages = imageCount;
         this.#prefetchedImageCount += reservedImages;
-        preparedMessage = prefetchInboundImages(inboundMessage, this.#signal);
+        preparedMessage = prefetchInboundImages(combinedMessage, this.#signal,
+          this.#harness.getImageInputLimits?.() ?? imageInputLimits());
       } else {
-        preparedMessage = imageQueueFullMessage(inboundMessage);
+        preparedMessage = imageQueueFullMessage(combinedMessage);
       }
     }
+    // Keep quoted media separate until local command and interaction routing is done.
+    preparedMessage = {
+      ...preparedMessage,
+      images: preparedMessage.images.slice(0, directCount),
+      quotedImages: preparedMessage.images.slice(directCount),
+      missingQuotedImageCount: quoteContents.length - quotedImages.length,
+    };
     preparedMessage = prefetchInboundFiles(preparedMessage, this.#signal);
     const previous = this.#queues.get(key) ?? Promise.resolve();
     const current = previous
@@ -1135,6 +1352,7 @@ export class WecomHarnessBridge {
   }
 
   async waitForIdle() {
+    await this.#busyMessages.whenIdle();
     await Promise.allSettled([
       ...this.#queues.values(),
       ...[...this.#pendingInteractions.values()].flatMap((pending) => (
@@ -1149,6 +1367,7 @@ export class WecomHarnessBridge {
   async #processFastCommand(frame, messageId, chatId, key, message, runner) {
     this.#signal?.throwIfAborted();
     if (this.#state.hasSeen(messageId)) return;
+    const previousFailure = this.#status.lastMessageError;
     await this.#state.markSeen(messageId);
     this.#status.messagesReceived += 1;
     this.#status.lastMessageAt = new Date().toISOString();
@@ -1159,8 +1378,14 @@ export class WecomHarnessBridge {
       hasFiles: hasInboundFiles(message),
       pendingInteraction: this.#pendingInteractions.has(key)
         || this.#approvals.hasPending(key),
+      busy: this.#queues.has(key) || this.#batchInputs.status(key).phase !== 'idle',
       control: { owner: this, key },
       deferredDelivery: this.#deferred,
+      enhancement: captureContextEnhancementSource(
+        this.#contextEnhancement,
+        bodyOf(frame).chattype === 'single' ? 'direct' : 'group',
+        () => ({ channel: 'wecom', senderId: bodyOf(frame).from?.userid, chatId }),
+      ),
     });
     if (result?.stopped) {
       await Promise.allSettled([
@@ -1171,17 +1396,24 @@ export class WecomHarnessBridge {
     for (const reply of result?.messages ?? [result?.message]) {
       if (reply) await this.#sendImmediate(frame, chatId, reply);
     }
-    this.#status.lastError = null;
+    if (!this.#status.lastMessageError || this.#status.lastMessageError === previousFailure) {
+      this.#status.lastError = null;
+    }
   }
 
   async #sendActive(chatId, text) {
     const providerMessageIds = [];
     for (const chunk of splitUtf8(text)) {
       this.#signal?.throwIfAborted();
-      const result = await this.#client.sendMessage(
-        chatId,
-        { msgtype: 'markdown', markdown: { content: chunk } },
-      );
+      let result;
+      try {
+        result = await this.#client.sendMessage(
+          chatId,
+          { msgtype: 'markdown', markdown: { content: chunk } },
+        );
+      } catch (error) {
+        throw wecomSendError(error, 'sendMessage');
+      }
       const messageId = providerMessageId(result);
       if (messageId) providerMessageIds.push(messageId);
     }
@@ -1260,7 +1492,7 @@ export class WecomHarnessBridge {
       this.#status.messagesReceived += 1;
       this.#status.lastMessageAt = new Date().toISOString();
     }
-    const message = preparedMessage ?? wecomInboundMessage(frame, this.#client);
+    const message = preparedMessage ?? this.#inboundMessage(frame);
     const text = message.content;
     const hasImages = hasInboundImages(message);
     const hasFiles = hasInboundFiles(message);
@@ -1268,6 +1500,7 @@ export class WecomHarnessBridge {
     const key = conversationKey(frame);
     let streamId = null;
     let streamStarted = false;
+    let streamCtl = null;
     let streamThinkingText = t('正在思考中…');
     let streamAnswerText = '';
     let batchSettled = batchSubmission === null;
@@ -1290,9 +1523,42 @@ export class WecomHarnessBridge {
         await this.#state.markSeen(messageId);
         return;
       }
-      if (!hasImages && !hasFiles && command === '/new') {
-        await this.#state.clearSession(key);
-        await this.#sendImmediate(frame, chatId, t('已开启新会话。请发送你的问题。'));
+      if (!hasImages && !hasFiles && isNewCommand(text)) {
+        const created = await createConversationSession({ state: this.#state, harness: this.#harness, key, title: newCommandTitle(text) });
+        await this.#sendImmediate(frame, chatId, created.failed ? t('暂时无法创建新会话，请稍后重试。') : t('已开启新会话。请发送你的问题。'));
+        await this.#state.markSeen(messageId);
+        return;
+      }
+      if (!hasImages && !hasFiles && isSessionNavCommand(text)) {
+        const nav = await runSessionNavTextCommand(text, this.#harness, this.#state, key, {
+          signal: this.#signal,
+        });
+        if (nav) {
+          for (const reply of nav.messages ?? [nav.message]) {
+            await this.#sendImmediate(frame, chatId, reply);
+          }
+          if (nav.askText) {
+            const followUp = this.#enqueueMessage(
+              {
+                ...frame,
+                body: {
+                  ...(frame?.body ?? {}),
+                  msgtype: 'text',
+                  text: { content: nav.askText },
+                  mixed: undefined,
+                  image: undefined,
+                  voice: undefined,
+                },
+              },
+              `${messageId}-ask`,
+              key,
+            );
+            followUp.catch((error) => {
+              this.#logger.warn?.(`[dsh-im:wecom] follow-up ask after a nav command failed:`, error?.message ?? error);
+              this.#sendImmediate(frame, chatId, t('切换后的提问发送失败，请重试。')).catch(() => undefined);
+            });
+          }
+        }
         await this.#state.markSeen(messageId);
         return;
       }
@@ -1333,10 +1599,23 @@ export class WecomHarnessBridge {
       } catch (error) {
         this.#logger.warn?.('[dsh-im:wecom] unable to start a stream; using an active reply:', error);
       }
+      streamCtl = createWecomStreamSupervisor({
+        client: this.#client,
+        frame,
+        chatId,
+        generateStreamId: () => this.#generateReqId('stream'),
+        previewText: () => splitUtf8(streamContent(streamThinkingText, streamAnswerText))[0],
+        logger: this.#logger,
+        rotateAfterMs: this.#streamRotateAfterMs,
+        silentProbeMs: this.#streamSilentProbeMs,
+      });
+      if (streamStarted) streamCtl.start(streamId);
 
       let content = hasImages || hasReply
-        ? await promptContentForInboundMessage(message, { signal: this.#signal })
+        ? await promptContentForInboundMessage(message, { signal: this.#signal, deferImages: true })
         : undefined;
+      const imageGuidance = quotedImageGuidance(message);
+      if (imageGuidance) content.push({ type: 'text', text: imageGuidance });
       const snapshot = this.#acceptedMessageIds.get(messageId);
       let contextEnhanced = false;
       if (snapshot) {
@@ -1351,12 +1630,15 @@ export class WecomHarnessBridge {
       await this.#state.markSeen(messageId);
       promptRecorded = true;
       const { answer, artifacts = [] } = await askInWorkspaceSession({
+        onNotice: (notice) => this.#sendActive(chatId, notice),
         deferredDelivery: () => ({ coordinator: this.#deferred, target: { chatId } }),
         harness: this.#harness,
         state: this.#state,
         key,
         text,
         content,
+        titleText: batchSubmission?.title,
+        sourceGuidance: snapshot?.config?.guidance,
         contextEnhanced,
         createOptions: { signal: this.#signal },
         existsOptions: { signal: this.#signal },
@@ -1374,7 +1656,7 @@ export class WecomHarnessBridge {
                 const preview = splitUtf8(
                   streamContent(streamThinkingText, streamAnswerText),
                 )[0];
-                if (preview) await this.#client.replyStreamNonBlocking(frame, streamId, preview, false);
+                if (preview) await streamCtl.progress(preview);
               }
             : undefined,
           onInteraction: (interaction) => this.#handleInteraction(interaction, {
@@ -1385,6 +1667,7 @@ export class WecomHarnessBridge {
           }),
           onInteractionResolved: (resolution) => this.#handleInteractionResolved(resolution),
           files: message.files,
+          images: [...message.images, ...(message.quotedImages ?? [])],
         },
       });
       if (batchSubmission) {
@@ -1404,7 +1687,7 @@ export class WecomHarnessBridge {
         if (streamStarted && streamChunks.length > 0) {
           try {
             const providerMessageIds = [];
-            const streamed = await this.#client.replyStream(frame, streamId, streamChunks[0], true);
+            const streamed = await streamCtl.finishStream(streamChunks[0]);
             const streamedMessageId = providerMessageId(streamed);
             if (streamedMessageId) providerMessageIds.push(streamedMessageId);
             for (const chunk of streamChunks.slice(1)) {
@@ -1434,7 +1717,7 @@ export class WecomHarnessBridge {
           });
         }
       } catch (error) {
-        textSendError = channelDeliveryFailure(error);
+        textSendError = wecomSendError(error, 'sendMessage');
         this.#logger.warn?.(
           '[dsh-im:wecom] final text delivery failed; continuing with result files:',
           error,
@@ -1470,11 +1753,8 @@ export class WecomHarnessBridge {
       }
       if (error?.code === 'turn-stopped') {
         if (streamStarted && streamId) {
-          await this.#client.replyStream(
-            frame,
-            streamId,
+          await streamCtl.finishStream(
             streamContent(streamThinkingText, t('已停止。'), { finish: true }),
-            true,
           )
             .catch(() => undefined);
         }
@@ -1491,18 +1771,16 @@ export class WecomHarnessBridge {
       });
       this.#logger.error?.(
         `[dsh-im:wecom] failed to process an inbound message [${failure.referenceId}]`,
+        wecomSendDiagnostic(error),
       );
       const errorText = messageFailureText(failure);
       const visibleError = batchFailureMessage
         ? `${errorText}\n\n${batchFailureMessage}`
         : errorText;
       try {
-        if (streamStarted && streamId) {
-          await this.#client.replyStream(
-            frame,
-            streamId,
+        if (streamStarted && streamId && streamCtl.isAlive()) {
+          await streamCtl.finishStream(
             streamContent(streamThinkingText, visibleError, { finish: true }),
-            true,
           );
         } else {
           await this.#sendImmediate(frame, chatId, visibleError);
@@ -1512,6 +1790,7 @@ export class WecomHarnessBridge {
         this.#logger.error?.('[dsh-im:wecom] failed to send the safe error reply');
       }
     } finally {
+      streamCtl?.stop();
       await Promise.allSettled([
         this.#cancelPendingInteraction(key),
         this.#approvals.closeRoute(key),
@@ -1633,6 +1912,12 @@ export class WecomHarnessBridge {
       await this.#sendImmediate(frame, chatId, t('回答提交失败，请重新发送当前问题的答案。'))
         .catch(() => undefined);
     }
+  }
+
+  async presentSessionSyncApproval(interaction, context, options = {}) {
+    return this.#approvals.handleSessionSyncRequested(interaction, context, {
+      ...options, runtimeSignal: this.#signal, accessPolicy: this.#accessPolicy,
+    });
   }
 
   async #handleInteraction(interaction, {

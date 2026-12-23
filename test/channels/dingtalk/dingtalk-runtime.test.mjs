@@ -3,6 +3,9 @@ import test from 'node:test';
 
 import { DingtalkRuntime } from '../../../src/channels/dingtalk/dingtalk-runtime.mjs';
 import { rememberConnectionTestTarget } from '../../../src/channels/shared/connection-test.mjs';
+import { keepEventLoopAlive } from '../../helpers/loop-keeper.mjs';
+
+keepEventLoopAlive();
 
 async function eventually(predicate, timeoutMs = 1_000) {
   const deadline = Date.now() + timeoutMs;
@@ -44,6 +47,40 @@ function stateFixture() {
     },
   };
 }
+
+test('runtime clears monitor diagnostics after recovery and a normal stop', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const client = {
+    connected: true, socket: { readyState: 1 },
+    registerCallbackListener() {}, socketCallBackResponse() {},
+    async connect() { this.connected = true; this.socket.readyState = 1; },
+    async disconnect() { this.connected = false; this.socket.readyState = 3; },
+  };
+  const runtime = new DingtalkRuntime({
+    config: { botId: 'one', clientId: 'ding-client', approvedSenders: [] },
+    clientSecret: 'host-secret', harness: { ensureRunning: async () => true },
+    state: stateFixture(), logger: { error() {}, warn() {} },
+    streamFactory: async () => ({ client, topic: 'robot-topic' }),
+  });
+  t.after(() => runtime.stop());
+  await runtime.start();
+  client.connected = false; client.socket.readyState = 3;
+  t.mock.timers.tick(1_000);
+  const first = runtime.status.error;
+  assert.equal(first.details.reason, 'unknown');
+  assert.equal(first.details.stage, 'connection.poll');
+  client.connected = true; client.socket.readyState = 1;
+  t.mock.timers.tick(1_000);
+  assert.equal(runtime.status.error, null);
+  client.connected = false; client.socket.readyState = 3;
+  t.mock.timers.tick(1_000);
+  assert.notEqual(runtime.status.error.details.referenceId, first.details.referenceId);
+  await runtime.stop();
+  assert.equal(runtime.status.error, null);
+  await runtime.start();
+  assert.equal(runtime.status.ready, true);
+  assert.equal(runtime.status.error, null);
+});
 
 test('runtime sends a DingTalk connection test only through the remembered private webhook', async () => {
   const state = stateFixture();
@@ -98,6 +135,10 @@ test('runtime sends a DingTalk connection test only through the remembered priva
   });
   assert.equal(proactiveSends[0].text, '主动投递');
   assert.equal('sessionWebhook' in proactiveSends[0], false);
+  await runtime.sendProactiveText({ kind: 'user', route: { userId: 'staff-one' } },
+    '**answer**', { format: 'markdown' });
+  assert.equal(proactiveSends[1].format, 'markdown');
+  assert.equal(proactiveSends[1].target.userId, 'staff-one');
   proactiveFailure = Object.assign(new Error('provider detail'), { code: 'send-rejected' });
   await assert.rejects(() => runtime.sendProactiveText({
     kind: 'user',
@@ -197,6 +238,43 @@ test('runtime owns one DWClient, waits for socket OPEN, acknowledges first, and 
   assert.deepEqual(order.at(-1), ['disconnect']);
   assert.equal(runtime.status.ready, false);
   assert.equal(runtime.status.dingtalkStreamState, 'idle');
+});
+
+test('text-only mode skips AI Cards and switching formats affects the next turn without reconnecting', async (t) => {
+  const listeners = new Map();
+  const sent = [];
+  const client = {
+    connected: true, registerCallbackListener: (name, cb) => listeners.set(name, cb),
+    async connect() {}, disconnect() {}, socketCallBackResponse() {},
+  };
+  const runtime = new DingtalkRuntime({
+    config: { clientId: 'ding-client', streamingCard: false },
+    clientSecret: 'secret', state: stateFixture(),
+    harness: {
+      ensureRunning: async () => true, sessionExists: async () => true,
+      createSession: async () => 'session', ask: async (_id, prompt) => 'reply ' + prompt,
+    },
+    api: {
+      sendText: async ({ text }) => sent.push(['text', text]),
+      createAiCard: async () => ({ cardInstanceId: 'local' }),
+      updateAiCard: async () => {},
+      finishAiCard: async ({ text }) => { sent.push(['card', text]); return { delivered: true, completed: true }; },
+    },
+    streamFactory: async () => ({ client, topic: 'robot' }),
+  });
+  t.after(() => runtime.stop());
+  await runtime.start();
+  const send = (id) => listeners.get('robot')({
+    headers: { messageId: id },
+    data: { msgId: id, msgtype: 'text', text: { content: id }, conversationType: '1',
+      senderStaffId: 'one', sessionWebhook: 'https://oapi.dingtalk.com/robot/reply?ticket=opaque' },
+  });
+  send('one');
+  await eventually(() => runtime.status.messagesReplied === 1);
+  runtime.setStreamingCard(true);
+  send('two');
+  await eventually(() => runtime.status.messagesReplied === 2);
+  assert.deepEqual(sent, [['text', 'reply one'], ['card', 'reply two']]);
 });
 
 test('runtime acknowledges a card callback before applying it and ignores callbacks after stop', async () => {
@@ -436,7 +514,7 @@ test('runtime never reports ready when connect resolves before the socket opens 
   assert.equal(disconnects, 1);
   assert.equal(runtime.status.ready, false);
   assert.equal(runtime.status.dingtalkStreamState, 'failed');
-  assert.match(runtime.status.lastError, /handshake timed out/);
+  assert.equal(runtime.status.lastError, '钉钉连接未就绪，请稍后重试。');
 });
 
 test('runtime bounds a stalled SDK gateway lookup and disconnects a late connection', async () => {

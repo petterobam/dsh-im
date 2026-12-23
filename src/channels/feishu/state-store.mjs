@@ -1,6 +1,8 @@
 import { deferredStateAccess, normalizeDeferredState } from '../shared/deferred-state.mjs';
+import { createSessionRingSupport, normalizePendingTitles, normalizeSessionRings } from '../shared/session-ring-support.mjs';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
+import { isFeishuMessageId, parseFeishuTopicKey } from './topic-key.mjs';
 
 const EMPTY_STATE = Object.freeze({
   version: 1,
@@ -10,6 +12,8 @@ const EMPTY_STATE = Object.freeze({
   deferred: {},
   includeArchivedSessions: false,
   topics: {},
+  threadAnchors: {},
+  mirrors: {},
 });
 
 /** One conversation key may watch at most this many sessions. */
@@ -31,6 +35,12 @@ export class StateStore {
 
   constructor(path) {
     this.#path = path;
+    // The navigation ring is a view over this store's state, shared with the
+    // channels that inherit `ConversationStateStore`.
+    Object.assign(this, createSessionRingSupport({
+      state: () => this.#state,
+      persist: () => this.#persist(),
+    }));
   }
 
   async load() {
@@ -46,6 +56,16 @@ export class StateStore {
           ? parsed.includeArchivedSessions
           : false,
         topics: parsed.topics && typeof parsed.topics === 'object' ? parsed.topics : {},
+        threadAnchors: parsed.threadAnchors && typeof parsed.threadAnchors === 'object'
+          && !Array.isArray(parsed.threadAnchors) ? parsed.threadAnchors : {},
+        mirrors: parsed.mirrors && typeof parsed.mirrors === 'object' ? parsed.mirrors : {},
+        // A state file written before the navigation ring existed loads unchanged.
+        ...(Object.keys(normalizeSessionRings(parsed.rings)).length
+          ? { rings: normalizeSessionRings(parsed.rings) }
+          : {}),
+        ...(Object.keys(normalizePendingTitles(parsed.pendingTitles)).length
+          ? { pendingTitles: normalizePendingTitles(parsed.pendingTitles) }
+          : {}),
       };
     } catch (error) {
       if (error?.code !== 'ENOENT') throw error;
@@ -59,6 +79,21 @@ export class StateStore {
   patchDeferred(id, patch) { return this.#deferred.patch(id, patch); }
   removeDeferred(id) { return this.#deferred.remove(id); }
 
+  // ── Mirrors (persisted: open session-sync cards, recovered at startup) ──
+  setMirror(sessionId, entry) {
+    this.#state.mirrors[sessionId] = entry;
+    return this.#persist();
+  }
+
+  clearMirror(sessionId) {
+    delete this.#state.mirrors[sessionId];
+    return this.#persist();
+  }
+
+  mirrorEntries() {
+    return Object.entries(this.#state.mirrors ?? {});
+  }
+
   sessionFor(key) {
     return this.#state.sessions[key] ?? null;
   }
@@ -70,11 +105,13 @@ export class StateStore {
 
   async clearSession(key) {
     delete this.#state.sessions[key];
+    delete this.#state.threadAnchors[key];
     await this.#persist();
   }
 
   async clearSessions() {
     this.#state.sessions = {};
+    this.#state.threadAnchors = {};
     await this.#persist();
   }
 
@@ -147,7 +184,19 @@ export class StateStore {
     return [...ids];
   }
 
-  // ── Deferred delivery (persisted: surviving restarts) ───────────────────
+  // Native threads keep their original conversation key. Putting these
+  // anchors in topics would cause #resolveKey to switch to a managed Session.
+  threadAnchorFor(key) {
+    const id = this.#state.threadAnchors[key];
+    return isFeishuMessageId(id) ? id : null;
+  }
+
+  async setThreadAnchor(key, messageId) {
+    if (!parseFeishuTopicKey(key)?.threadId || !isFeishuMessageId(messageId)
+      || this.#state.threadAnchors[key] === messageId) return;
+    this.#state.threadAnchors[key] = messageId;
+    await this.#persist();
+  }
 
   // ── Managed Feishu topics (thread_id → root message, persisted) ────────
 
@@ -185,12 +234,13 @@ export class StateStore {
 
   async #persist() {
     const snapshot = JSON.stringify(this.#state, null, 2) + '\n';
-    this.#writeQueue = this.#writeQueue.then(async () => {
+    const operation = this.#writeQueue.then(async () => {
       await mkdir(dirname(this.#path), { recursive: true, mode: 0o700 });
       const temporary = `${this.#path}.tmp`;
       await writeFile(temporary, snapshot, { encoding: 'utf8', mode: 0o600 });
       await rename(temporary, this.#path);
     });
-    await this.#writeQueue;
+    this.#writeQueue = operation.then(() => undefined, () => undefined);
+    await operation;
   }
 }

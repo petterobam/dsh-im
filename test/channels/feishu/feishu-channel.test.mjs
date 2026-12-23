@@ -14,8 +14,15 @@ function fakeClient(overrides = {}) {
     reactionsRemoved: [],
     fileUploads: [],
     imageUploads: [],
+    rawRequests: [],
   };
   const client = {
+    request: async (request) => {
+      calls.rawRequests.push(request);
+      return request.method === 'POST'
+        ? { code: 0, data: { cot_id: 'cot-test', message_id: 'om-cot-test' } }
+        : { code: 0 };
+    },
     cardkit: { v1: {
       card: {
         create: async (request) => {
@@ -83,6 +90,7 @@ function fakeClient(overrides = {}) {
   if (overrides.uploadImage) client.im.v1.image.create = overrides.uploadImage;
   if (overrides.replyMessage) client.im.v1.message.reply = overrides.replyMessage;
   if (overrides.createMessage) client.im.v1.message.create = overrides.createMessage;
+  if (overrides.rawRequest) client.request = overrides.rawRequest;
   return { client, calls };
 }
 
@@ -290,6 +298,46 @@ test('VerifiedFeishuChannel checks reaction API results', async () => {
   assert.equal(calls.reactionsRemoved[0].path.reaction_id, 'reaction-test');
 });
 
+test('VerifiedFeishuChannel opens and writes a native thinking process', async () => {
+  const { client, calls } = fakeClient();
+  const channel = new VerifiedFeishuChannel({ client });
+
+  const handle = await channel.createCot('oc_chat', {
+    replyTo: 'om_user',
+    hidden: false,
+  });
+  const events = [{
+    event_type: 'RUN_STARTED',
+    content: '{"runId":"turn-1"}',
+    timestamp: '1',
+  }];
+  await channel.writeCotEvents(handle, events);
+
+  assert.deepEqual(handle, { cotId: 'cot-test', messageId: 'om-cot-test' });
+  assert.deepEqual(calls.rawRequests, [
+    {
+      method: 'POST',
+      url: '/open-apis/im/v1/message_cot?receive_id_type=chat_id',
+      data: {
+        receive_id: 'oc_chat',
+        origin_message_id: 'om_user',
+        cot_hidden: false,
+        enable_badge: false,
+        update_feed_rank: false,
+      },
+    },
+    {
+      method: 'PUT',
+      url: '/open-apis/im/v1/message_cot',
+      data: {
+        events,
+        message_id: 'om-cot-test',
+        cot_id: 'cot-test',
+      },
+    },
+  ]);
+});
+
 test('VerifiedFeishuChannel uploads a materialized result and replies with a native file message', async () => {
   const { client, calls } = fakeClient();
   const channel = new VerifiedFeishuChannel({ client });
@@ -320,6 +368,127 @@ test('VerifiedFeishuChannel uploads a materialized result and replies with a nat
     providerMessageIds: ['om-stream'],
     artifacts: [{ artifactId: 'artifact-html', outcome: 'sent' }],
   });
+});
+
+function videoFile() {
+  return {
+    artifactId: 'video-1',
+    deliveryKey: 'video-key',
+    fileName: '预览.MP4',
+    mediaType: 'video/mp4',
+    bytes: Buffer.from('video'),
+  };
+}
+
+function mp4Box(type, payload, extended = false) {
+  const header = Buffer.alloc(extended ? 16 : 8);
+  const size = header.length + payload.length;
+  header.writeUInt32BE(extended ? 1 : size);
+  header.write(type, 4);
+  if (extended) header.writeBigUInt64BE(BigInt(size), 8);
+  return Buffer.concat([header, payload]);
+}
+
+test('Feishu displays MP4 movie duration in milliseconds for both movie header versions', async () => {
+  for (const version of [0, 1]) {
+    const { client, calls } = fakeClient();
+    const header = Buffer.alloc(32);
+    header[0] = version;
+    header.writeUInt32BE(90_000, version ? 20 : 12);
+    if (version) header.writeBigUInt64BE(450_000n, 24);
+    else header.writeUInt32BE(450_000, 16);
+    const bytes = Buffer.concat([
+      mp4Box('mdat', Buffer.from('moov...mvhd')),
+      mp4Box('moov', mp4Box('mvhd', header), version === 1),
+    ]);
+    await new VerifiedFeishuChannel({ client }).sendFile('oc_video', { ...videoFile(), bytes });
+    assert.equal(calls.fileUploads[0].data.duration, 5000);
+    assert.equal(calls.fileUploads[0].data.file, bytes);
+  }
+});
+
+test('malformed boxes and unknown MP4 durations do not block upload or invent a duration', async () => {
+  const header = Buffer.alloc(20);
+  header.writeUInt32BE(1000, 12);
+  header.writeUInt32BE(0xffffffff, 16);
+  for (const bytes of [
+    Buffer.from('000000016d6f6f76', 'hex'),
+    Buffer.from('000000036d6f6f76', 'hex'),
+    mp4Box('moov', mp4Box('mvhd', header)).subarray(0, -1),
+    mp4Box('moov', mp4Box('mvhd', header)),
+    mp4Box('moov', mp4Box('mvhd', Buffer.alloc(20))),
+    mp4Box('moov', mp4Box('mvhd', Buffer.from([1]))),
+  ]) {
+    const { client, calls } = fakeClient();
+    await new VerifiedFeishuChannel({ client }).sendFile('oc_video', { ...videoFile(), bytes });
+    assert.equal('duration' in calls.fileUploads[0].data, false);
+    assert.equal(calls.messages[0].data.msg_type, 'post');
+  }
+});
+
+test('Feishu uploads MP4 as video and sends one readable post even without a MIME type', async () => {
+  const { client, calls } = fakeClient();
+  const channel = new VerifiedFeishuChannel({ client });
+  const receipt = await channel.sendFile('oc_video', { ...videoFile(), mediaType: undefined });
+  assert.equal(calls.fileUploads.length, 1);
+  assert.equal(calls.fileUploads[0].data.file_type, 'mp4');
+  assert.equal(calls.messages.length, 1);
+  assert.equal(calls.messages[0].data.msg_type, 'post');
+  assert.equal(calls.messages[0].data.receive_id, 'oc_video');
+  assert.deepEqual(JSON.parse(calls.messages[0].data.content), {
+    zh_cn: { title: '预览.MP4', content: [[{ tag: 'media', file_key: 'file-key-test' }]] },
+  });
+  assert.equal(receipt.artifacts[0].outcome, 'sent');
+  await channel.sendFile('oc_video', { ...videoFile(), mediaType: 'video/quicktime', fileName: 'result.mov' });
+  assert.equal(calls.fileUploads[1].data.file_type, 'stream');
+  assert.equal(calls.messages[1].data.msg_type, 'file');
+});
+
+test('Feishu keeps a video post in the original thread and reports its anchor', async () => {
+  const requests = [];
+  const { client, calls } = fakeClient({ replyMessage: async (request) => {
+    requests.push(request);
+    return { code: 0, data: { message_id: 'om_post', thread_id: 'omt_video' } };
+  } });
+  const channel = new VerifiedFeishuChannel({ client });
+  const threads = [];
+  const receipt = await channel.sendFile('oc_video', { ...videoFile(), fileName: 'clip' }, {
+    replyTo: 'om_root', replyInThread: true, onReplyThreadId: (id) => threads.push(id),
+  });
+  assert.equal(calls.fileUploads.length, 1);
+  assert.equal(calls.fileUploads[0].data.file_type, 'mp4');
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].path.message_id, 'om_root');
+  assert.equal(requests[0].data.msg_type, 'post');
+  assert.equal(requests[0].data.reply_in_thread, true);
+  assert.deepEqual(JSON.parse(requests[0].data.content), {
+    zh_cn: { title: 'clip', content: [[{ tag: 'media', file_key: 'file-key-test' }]] },
+  });
+  assert.deepEqual(threads, ['omt_video']);
+  assert.deepEqual(receipt.providerMessageIds, ['om_post']);
+});
+
+test('Feishu never switches video formats on uncertain delivery, rate limits, cancellation or missing permission', async () => {
+  for (const code of [230049, 230020, 99991672, 99992402, 'timeout', 'abort']) {
+    const controller = new AbortController();
+    const requests = [];
+    const { client } = fakeClient({ replyMessage: async (request) => {
+      requests.push(structuredClone(request));
+      if (code === 'timeout') throw new Error('timeout');
+      if (code === 'abort') {
+        controller.abort();
+        return { code: 99992402 };
+      }
+      return { code };
+    } });
+    const channel = new VerifiedFeishuChannel({ client });
+    await assert.rejects(channel.sendFile('oc_video', videoFile(), {
+      replyTo: 'om_root', signal: controller.signal,
+    }));
+    assert.equal(requests.length, code === 230049 ? 2 : 1);
+    assert.equal(requests[0].data.msg_type, 'post');
+    assert.deepEqual(requests[0], requests.at(-1));
+  }
 });
 
 test('VerifiedFeishuChannel uploads an image and replies with a native image message', async () => {
@@ -846,4 +1015,296 @@ test('VerifiedFeishuChannel sends artifacts into a topic via reply_in_thread and
   assert.equal(calls.replies[0].data.reply_in_thread, true);
   assert.equal(calls.replies[0].data.msg_type, 'file');
   assert.deepEqual(threadIds, ['omt_file']);
+});
+
+test('issue #163: setContent 的在途写不会飞越 rotate() 的定格（定格基于最新快照且定格后零写回）', async () => {
+  let releaseFirstWrite;
+  const gate = new Promise((resolve) => { releaseFirstWrite = resolve; });
+  const { client, calls } = fakeClient({
+    updateContent: async (request) => {
+      calls.updates.push(request);
+      if (calls.updates.length === 1) await gate; // 第一条卡写挂在未决状态
+      return { code: 0 };
+    },
+  });
+  const channel = new VerifiedFeishuChannel({ client, initialText: '正在思考…' });
+  await channel.stream('oc_chat', {
+    markdown: async (controller) => {
+      const firstWrite = controller.setContent('第一步进行中'); // 在途
+      const rotation = controller.rotate();                     // 并发换卡
+      releaseFirstWrite();
+      await firstWrite;
+      await rotation;
+    },
+  });
+  const oldCardWrites = calls.updates.filter((u) => u.path.card_id === 'card-test');
+  // 修复后 lastContent 在 await 写卡之前推进，定格内容必须基于「第一步进行中」；
+  // 修复前定格读到的是 initialText「正在思考…」。
+  assert.ok(oldCardWrites.at(-1).data.content.startsWith('第一步进行中'),
+    '定格内容必须基于最新快照');
+  assert.ok(oldCardWrites.at(-1).data.content.includes('最终结果见下方'),
+    '旧卡的最后一次写必须是定格内容（定格后零写回）');
+});
+
+test('issue #163: interactionPresented() 之前 setContent 不建新卡，之后才建', async () => {
+  const { client, calls } = fakeClient();
+  const channel = new VerifiedFeishuChannel({ client, initialText: '正在思考…' });
+  await channel.stream('oc_chat', {
+    markdown: async (controller) => {
+      await controller.setContent('第一步进行中');
+      await controller.rotate();
+      await controller.setContent('挂起期快照'); // 挂起：不得建卡
+      controller.interactionPresented();          // 模拟 bridge 呈现提问卡后通知
+      await controller.setContent('恢复后的更新');
+    },
+  });
+  assert.equal(calls.cards.length, 2, '挂起期不得建新卡，呈现后只建一张');
+  const newCardWrites = calls.updates.filter((u) => u.path.card_id === 'card-test-2');
+  assert.ok(newCardWrites.at(-1).data.content.includes('恢复后的更新'));
+});
+
+test('issue #163: interactionPresented() 幂等且未换卡时调用无害', async () => {
+  const { client, calls } = fakeClient();
+  const channel = new VerifiedFeishuChannel({ client, initialText: '正在思考…' });
+  await channel.stream('oc_chat', {
+    markdown: async (controller) => {
+      controller.interactionPresented();              // 未换卡
+      await controller.setContent('普通更新');
+      await controller.rotate();
+      controller.interactionPresented();
+      controller.interactionPresented();              // 重复
+      await controller.setContent('最终回答');
+    },
+  });
+  assert.equal(calls.cards.length, 2);
+});
+
+test('issue #163: 呈现后与冻结内容相同的重放快照不写卡，累计快照只写增量', async () => {
+  const { client, calls } = fakeClient();
+  const channel = new VerifiedFeishuChannel({ client, initialText: '正在思考…' });
+  await channel.stream('oc_chat', {
+    markdown: async (controller) => {
+      await controller.setContent('过程 A');
+      await controller.rotate();
+      controller.interactionPresented();
+      await controller.setContent('过程 A');               // 核心重放提问前快照
+      await controller.setContent('过程 A + 增量 B');       // 累计快照
+    },
+  });
+  const newCardWrites = calls.updates.filter((u) => u.path.card_id === 'card-test-2');
+  // 修复后剥前缀得「 + 增量 B」；修复前整卡写入原文。
+  assert.equal(newCardWrites.at(-1).data.content, ' + 增量 B', '新卡内容必须精确等于剥离冻结前缀后的增量');
+});
+
+test('issue #163: 终稿分段只含增量，不再重复提问前过程', async () => {
+  const { client, calls } = fakeClient();
+  const channel = new VerifiedFeishuChannel({ client, initialText: '正在思考…' });
+  await channel.stream('oc_chat', {
+    markdown: async (controller) => {
+      await controller.setContent('过程 A');
+      await controller.rotate();
+      controller.interactionPresented();
+      await controller.setContent('过程 A\n\n最终回答 B');
+    },
+  });
+  const newCardWrites = calls.updates.filter((u) => u.path.card_id === 'card-test-2');
+  assert.ok(newCardWrites.at(-1).data.content.includes('最终回答 B'));
+  assert.ok(!newCardWrites.at(-1).data.content.includes('过程 A'), '终稿不得重放冻结前缀');
+  const oldCardWrites = calls.updates.filter((u) => u.path.card_id === 'card-test');
+  assert.ok(oldCardWrites.at(-1).data.content.includes('过程 A'), '提问前过程保留在旧卡');
+});
+
+test('issue #163: 非前缀匹配的工具行原样写入新卡（回归锚）', async () => {
+  const { client, calls } = fakeClient();
+  const channel = new VerifiedFeishuChannel({ client, initialText: '正在思考…' });
+  await channel.stream('oc_chat', {
+    markdown: async (controller) => {
+      await controller.setContent('过程 A');
+      await controller.rotate();
+      controller.interactionPresented();
+      await controller.setContent('_正在使用 read_file…_');
+    },
+  });
+  const newCardWrites = calls.updates.filter((u) => u.path.card_id === 'card-test-2');
+  assert.equal(newCardWrites.at(-1).data.content, '_正在使用 read_file…_');
+});
+
+test('issue #163: 两轮提问链式去重：第二轮冻结基线为第一轮累计快照', async () => {
+  const { client, calls } = fakeClient();
+  const channel = new VerifiedFeishuChannel({ client, initialText: '正在思考…' });
+  await channel.stream('oc_chat', {
+    markdown: async (controller) => {
+      await controller.setContent('过程 A');
+      await controller.rotate();
+      controller.interactionPresented();
+      await controller.setContent('过程 A + B1');      // 第一轮增量 B1
+      await controller.rotate();                        // 第二轮提问
+      controller.interactionPresented();
+      await controller.setContent('过程 A + B1 + B2');  // 第二轮增量「 + B2」
+    },
+  });
+  assert.equal(calls.cards.length, 3);
+  const card3Writes = calls.updates.filter((u) => u.path.card_id === 'card-test-3');
+  assert.ok(card3Writes.at(-1).data.content.includes('B2'));
+  assert.ok(!card3Writes.at(-1).data.content.includes('B1'), '第二轮新卡不得重放第一轮增量');
+  // 评审补充：第二张卡定格后只保留它实际展示的增量，不得被完整快照回写。
+  const card2Writes = calls.updates.filter((u) => u.path.card_id === 'card-test-2');
+  assert.ok(card2Writes.at(-1).data.content.includes('最终结果见下方'), '第二张卡必须定格');
+  assert.ok(!card2Writes.at(-1).data.content.includes('过程 A'), '定格不得把已剥离的前文写回第二张卡');
+  assert.ok(card2Writes.at(-1).data.content.includes('B1'), '定格保留第二张卡的增量');
+});
+
+test('issue #163: 超长快照换卡后，旧卡未展示的尾部进入新卡（不丢失）', async () => {
+  const { client, calls } = fakeClient();
+  const channel = new VerifiedFeishuChannel({ client, initialText: '正在思考…' });
+  const longText = `${'x'.repeat(30_000)}TAIL_MARKER`;
+  await channel.stream('oc_chat', {
+    markdown: async (controller) => {
+      await controller.setContent(longText);
+      await controller.rotate();
+      controller.interactionPresented();
+      await controller.setContent(`${longText}\n\n增量 B`);
+    },
+  });
+  const oldCardWrites = calls.updates.filter((u) => u.path.card_id === 'card-test');
+  assert.ok(!oldCardWrites.at(-1).data.content.includes('TAIL_MARKER'), '旧卡定格展示的是截断前缀');
+  const newCardWrites = calls.updates.filter((u) => u.path.card_id === 'card-test-2');
+  assert.ok(newCardWrites.at(-1).data.content.includes('TAIL_MARKER'), '旧卡未展示的尾部必须进入新卡');
+  assert.ok(newCardWrites.at(-1).data.content.includes('增量 B'), '增量同样保留');
+});
+
+test('rotation keeps transient tool statuses out of the frozen text prefix', async () => {
+  const { client, calls } = fakeClient();
+  const channel = new VerifiedFeishuChannel({ client });
+  await channel.stream('oc_chat', { markdown: async (controller) => {
+    await controller.setContent('正文 A');
+    await controller.rotate();
+    controller.interactionPresented();
+    await controller.setContent('_正在使用 read_file…_', { transient: true });
+    await controller.rotate();
+    controller.interactionPresented();
+    await controller.setContent('正文 A\n\n正文 B');
+  } });
+  assert.deepEqual(finalCardContents(calls), [
+    '正文 A\n\n⤵️ 最终结果见下方',
+    '_正在使用 read_file…_\n\n⤵️ 最终结果见下方',
+    '\n\n正文 B',
+  ]);
+});
+
+test('a final snapshot with no new text replaces the previous transient status', async () => {
+  const { client, calls } = fakeClient();
+  const channel = new VerifiedFeishuChannel({ client });
+  await channel.stream('oc_chat', { markdown: async (controller) => {
+    await controller.setContent('完整回答 A');
+    await controller.rotate();
+    controller.interactionPresented();
+    await controller.setContent('_正在整理结果…_', { transient: true });
+    const writesBeforeReplay = calls.updates.length;
+    await controller.setContent('完整回答 A');
+    assert.equal(calls.updates.length, writesBeforeReplay, 'replayed snapshots stay silent during generation');
+  } });
+  assert.equal(finalCardContents(calls).at(-1), '完整回答 A');
+  assert.equal(JSON.parse(calls.settings.at(-1).data.settings).config.streaming_mode, false);
+});
+
+test('rotation starts a text prefix after a placeholder or an unrelated text snapshot', async () => {
+  for (const initialSnapshot of [null, '先前独立正文']) {
+    const { client, calls } = fakeClient();
+    const channel = new VerifiedFeishuChannel({ client });
+    await channel.stream('oc_chat', { markdown: async (controller) => {
+      if (initialSnapshot) await controller.setContent(initialSnapshot);
+      await controller.rotate();
+      controller.interactionPresented();
+      await controller.setContent('新正文 A');
+      await controller.rotate();
+      controller.interactionPresented();
+      await controller.setContent('新正文 A\n\n后续 B');
+    } });
+    assert.equal(finalCardContents(calls).at(-1), '\n\n后续 B');
+  }
+});
+
+test('rotation freezes only content that reached the card after an update failure', async () => {
+  const { client, calls } = fakeClient({ updateContent: async (request) => {
+    if (request.data.content.includes('尚未送达 B') && !request.data.content.includes('最终 C')) {
+      throw new Error('update failed');
+    }
+    calls.updates.push(request);
+    return { code: 0 };
+  } });
+  const channel = new VerifiedFeishuChannel({ client });
+  await channel.stream('oc_chat', { markdown: async (controller) => {
+    await controller.setContent('正文 A');
+    await assert.rejects(controller.setContent('正文 A\n\n尚未送达 B'), /update failed/);
+    await controller.rotate();
+    controller.interactionPresented();
+    await controller.setContent('正文 A\n\n尚未送达 B\n\n最终 C');
+  } });
+  assert.deepEqual(finalCardContents(calls), [
+    '正文 A\n\n⤵️ 最终结果见下方',
+    '\n\n尚未送达 B\n\n最终 C',
+  ]);
+});
+
+test('recallMessage deletes through the message delete API and swallows failures', async () => {
+  const { client, calls } = fakeClient();
+  const channel = new VerifiedFeishuChannel({ client });
+
+  await channel.recallMessage('om_heartbeat');
+  assert.equal(calls.recalls.length, 1);
+  assert.equal(calls.recalls[0].path.message_id, 'om_heartbeat');
+
+  client.im.v1.message.delete = async () => { throw new Error('already gone'); };
+  await channel.recallMessage('om_gone');
+  assert.equal(calls.recalls.length, 1);
+});
+
+for (const [stage, install] of [
+  ['card.create', client => { client.cardkit.v1.card.create = () => new Promise(() => {}); }],
+  ['card message send', client => { client.im.v1.message.create = () => new Promise(() => {}); }],
+  ['cardElement.content', client => { client.cardkit.v1.cardElement.content = () => new Promise(() => {}); }],
+  ['card.settings', client => { client.cardkit.v1.card.settings = () => new Promise(() => {}); }],
+]) {
+  test(`silent ${stage} is bounded so the caller can fall back`, { timeout: 2_000 }, async () => {
+    const { client } = fakeClient();
+    install(client);
+    const channel = new VerifiedFeishuChannel({ client, cardOperationTimeoutMs: 20 });
+    await assert.rejects(channel.stream('test-chat', {
+      markdown: controller => controller.setContent('final answer'),
+    }), error => error.code === 'provider-timeout' && error.message.includes(stage));
+  });
+}
+
+test('a timed-out progress write does not block subsequent final content', { timeout: 2_000 }, async () => {
+  const { client, calls } = fakeClient();
+  const write = client.cardkit.v1.cardElement.content;
+  let first = true;
+  let lateResponse;
+  client.cardkit.v1.cardElement.content = request => {
+    if (!first) return write(request);
+    first = false;
+    return new Promise(resolve => { lateResponse = resolve; });
+  };
+  const channel = new VerifiedFeishuChannel({ client, cardOperationTimeoutMs: 20 });
+  await channel.stream('test-chat', { markdown: async controller => {
+    // Harness ignores a failed progress callback, then continues reading results.
+    await assert.rejects(controller.setContent('progress'), { code: 'provider-timeout' });
+    await controller.setContent('final answer');
+  }});
+  lateResponse({ code: 0 });
+  await Promise.resolve();
+  assert.equal(calls.updates.at(-1).data.content, 'final answer');
+  assert.equal(calls.updates.at(-1).data.sequence, 2);
+  assert.equal(calls.settings.length, 1);
+});
+
+test('a silent card recall bounds the wait and marks an attempted final write uncertain', { timeout: 2_000 }, async () => {
+  const failure = new Error('final write rejected');
+  const { client } = fakeClient({ updateContent: async () => { throw failure; } });
+  client.im.v1.message.delete = () => new Promise(() => {});
+  const channel = new VerifiedFeishuChannel({ client, cardOperationTimeoutMs: 20 });
+  await assert.rejects(channel.stream('test-chat', {
+    markdown: controller => controller.setContent('final answer', { final: true }),
+  }), error => error.code === 'channel-delivery-uncertain' && error.cause === failure);
 });

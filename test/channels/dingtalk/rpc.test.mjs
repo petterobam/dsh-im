@@ -1,3 +1,5 @@
+import { assertTestMessageFailure } from '../../fixtures/connection-diagnostics.mjs';
+import { managementFetch } from '../../fixtures/management-rpc.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
@@ -79,6 +81,22 @@ test('RPC validates mutating requests before invoking the controller', async () 
   assert.equal(calls, 0);
 });
 
+test('streaming card RPC accepts only a bot and boolean, and sanitizes its response', async () => {
+  const calls = [];
+  const handler = createDingtalkRpcHandler(controller({
+    updateStreamingCard: async (botId, streamingCard) => {
+      calls.push([botId, streamingCard]);
+      return { bots: [{ botId, streamingCard, secretRef: 'hidden' }] };
+    },
+  }));
+  const payload = { botId: 'dt_abc', streamingCard: false };
+  for (const invalid of [{ ...payload, streamingCard: 'false' }, { ...payload, extra: true }, { streamingCard: true }]) {
+    assert.equal((await handler(DINGTALK_ENDPOINTS.setStreamingCard, invalid)).error.code, 'bad-request');
+  }
+  assert.deepEqual(await handler('bot.streaming-card.set', payload), { ok: true, value: { bots: [payload] } });
+  assert.deepEqual(calls, [['dt_abc', false]]);
+});
+
 test('credential RPC accepts Client ID fields while keeping Client Secret host-only', async () => {
   let received;
   const handler = createDingtalkRpcHandler(controller({
@@ -115,27 +133,29 @@ test('RPC returns only the safe connection diagnostic projection', async () => {
     botId: 'dt_abc', sendTest: true,
   });
 
-  assert.deepEqual(result, { ok: false, error: publicError });
+  assert.equal(result.error.details.stage, 'connection.start');
+  assert.equal(result.error.details.referenceId, publicError.referenceId);
+  const { details, ...legacyError } = result.error;
+  assert.deepEqual({ ...result, error: legacyError }, { ok: false, error: publicError });
   assert.doesNotMatch(JSON.stringify(result), /must-not-leak|clientSecret|cause/);
 });
 
-test('RPC is registered for loopback clients only', () => {
+test('RPC honors an explicit loopback-only restriction', async () => {
   const registrations = [];
   const dispose = () => {};
   const ctx = {
     connection: {
-      rpc: {
-        handle: (...args) => {
-          registrations.push(args);
-          return dispose;
-        },
-      },
+      fetch: managementFetch((...args) => {
+        registrations.push(args);
+        return dispose;
+      }),
     },
   };
 
-  assert.equal(installDingtalkRpc(ctx, controller()), dispose);
+  assert.equal(installDingtalkRpc(ctx, controller(), undefined, 'loopback'), dispose);
   assert.equal(registrations[0][0], '/dingtalk');
-  assert.deepEqual(registrations[0][2], { authority: 'loopback' });
+  assert.equal(registrations[0][2].path, '/api/dsh-im/dingtalk');
+  await assert.rejects(registrations[0][1]('connection.status', {}, undefined, { host: 'remote.example' }), /HTTP 403/);
 });
 
 test('reconnect sends a DingTalk test message only for a connected bot and isolates send failures', async () => {
@@ -157,9 +177,7 @@ test('reconnect sends a DingTalk test message only for a connected bot and isola
     sendConnectionTest: async () => { throw new Error('expired webhook'); },
   }))(DINGTALK_ENDPOINTS.reconnectBot, { botId: 'dt_abc', sendTest: true });
   assert.equal(failedSend.ok, true);
-  assert.deepEqual(failedSend.value.testMessage, {
-    sent: false, code: 'test-message-failed',
-  });
+  assertTestMessageFailure(failedSend.value.testMessage);
 
   let offlineSendCalled = false;
   const offline = await createDingtalkRpcHandler(controller({
